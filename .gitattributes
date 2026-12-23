@@ -1,0 +1,6 @@
+* text=auto eol=lf
+*.zst binary
+*.gz binary
+*.dll binary
+*.ico binary
+*.png binary
