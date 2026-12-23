@@ -1,0 +1,19 @@
+[package]
+name = "codrar-formats"
+description = "Leitores dos formatos de Call of Duty WaW, BO1 e BO2 para PC"
+version.workspace = true
+edition.workspace = true
+# O decodificador wavelet foi adaptado do OpenAssetTools (GPL-3.0).
+license = "GPL-3.0-only"
+
+[dependencies]
+flate2.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["unbounded_depth"] }
+sha1 = "0.11"
+md-5 = "0.11"
+claxon = "0.4"
+symphonia = { version = "0.6", default-features = false, features = ["opt-simd", "id3v1", "id3v2", "adpcm", "flac", "ogg", "pcm", "vorbis", "wav", "aac", "aiff", "alac", "isomp4", "mp3", "caf"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Media_MediaFoundation", "Win32_Media_Audio", "Win32_System_Com", "Win32_System_LibraryLoader"] }

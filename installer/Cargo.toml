@@ -1,0 +1,38 @@
+[package]
+name = "codrar-instalador"
+description = "Instalador e desinstalador do CODRAR, só para o usuário atual"
+version.workspace = true
+edition.workspace = true
+license = "GPL-3.0-only"
+publish = false
+
+[[bin]]
+name = "CODRAR-Setup"
+path = "src/main.rs"
+
+[[bin]]
+name = "Desinstalar"
+path = "src/bin/desinstalar.rs"
+
+[lib]
+name = "instalador"
+path = "src/lib.rs"
+
+[dependencies]
+zstd = { workspace = true }
+winreg = "0.56"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Controls",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+winresource = "0.1"
+zstd = { workspace = true }
