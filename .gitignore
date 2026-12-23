@@ -1,0 +1,18 @@
+target/
+/pacotes/
+/Publicar/
+*.exe
+*.pdb
+*.tmp
+*.log
+*.bak
+Thumbs.db
+desktop.ini
+
+# Arquivos dos jogos nunca entram no repositório.
+*.ff
+*.iwd
+*.ipak
+*.sabs
+*.sabl
+*.iwi
