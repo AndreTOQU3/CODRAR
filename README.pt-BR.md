@@ -4,7 +4,7 @@
 
 Programa para Windows que abre os pacotes de **Call of Duty: World at War, Black Ops e Black Ops II**, além dos compactados comuns. É um único executável nativo: não usa WebView2 nem navegador embutido, e abre sem precisar ser instalado. Criado por **AndreTOQU3**.
 
-> **Antes de editar:** a edição de pacotes foi testada em cópias, conferindo o arquivo gravado, e ainda não dentro dos jogos. Trabalhe em cópias e em mods, nunca nos arquivos originais do jogo.
+> **Antes de editar:** trabalhe em cópias e em mods, nunca nos arquivos originais do jogo.
 
 ## Baixar
 

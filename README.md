@@ -4,7 +4,7 @@
 
 A native Windows archive manager for **Call of Duty: World at War, Black Ops and Black Ops II** packages. It browses, previews, extracts and edits `.ff`, `.iwd`, `.ipak`, `.sabs` and `.sabl` files, and also handles common archives. It is written in Rust, ships as a single executable, and uses no WebView2 or embedded browser.
 
-> **Before you edit:** package editing has been tested on copies, by checking the written files, and not yet inside the games. Work on copies and mods, never on the original game files.
+> **Before you edit:** work on copies and mods, never on the original game files.
 
 ## Download
 
