@@ -48,6 +48,34 @@ Source code of this exact version:
 License text: crates/rustyrar-core/assets/gsc/LICENSE.
 
 
+meshoptimizer 1.3, by Arseny Kapoulkine (MIT)
+https://github.com/zeux/meshoptimizer
+Reduces the triangles of new models. Included unmodified through the meshopt crate.
+
+    Copyright (c) 2016-2026 Arseny Kapoulkine
+
+    Permission is hereby granted, free of charge, to any person
+    obtaining a copy of this software and associated documentation
+    files (the "Software"), to deal in the Software without
+    restriction, including without limitation the rights to use,
+    copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the
+    Software is furnished to do so, subject to the following
+    conditions:
+
+    The above copyright notice and this permission notice shall be
+    included in all copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+    EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES
+    OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+    NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+    HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+    WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+    FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+    OTHER DEALINGS IN THE SOFTWARE.
+
+
 Microsoft Visual C++ Runtime (msvcp140.dll, vcruntime140.dll)
 Copyright (c) Microsoft Corporation. Redistributable files of Visual Studio, unmodified, used only by the
 OpenAssetTools programs above.
@@ -154,6 +182,7 @@ fearless_simd_macros 0.1.0 (Apache-2.0 OR MIT) https://github.com/linebender/fea
 filetime 0.2.30 (MIT/Apache-2.0) https://github.com/alexcrichton/filetime
 filetime_creation 0.2.0 (MIT/Apache-2.0) https://github.com/czy-29/filetime_creation
 flate2 1.1.11 (MIT OR Apache-2.0) https://github.com/rust-lang/flate2-rs
+float-cmp 0.10.0 (MIT) https://github.com/mikedilger/float-cmp
 foldhash 0.2.0 (Zlib) https://github.com/orlp/foldhash
 font-types 0.12.7 (MIT OR Apache-2.0) https://github.com/googlefonts/fontations
 generic-array 0.14.7 (MIT) https://github.com/fizyk20/generic-array.git
@@ -199,6 +228,7 @@ lzma-rust2 0.26.1 (Apache-2.0) https://github.com/hasenbanck/lzma-rust2/
 md-5 0.11.0 (MIT OR Apache-2.0) https://github.com/RustCrypto/hashes
 memchr 2.8.4 (Unlicense OR MIT) https://github.com/BurntSushi/memchr
 memmap2 0.9.12 (MIT OR Apache-2.0) https://github.com/RazrFalcon/memmap2-rs
+meshopt 0.7.0 (MIT OR Apache-2.0) https://github.com/gwihlidal/meshopt-rs
 miniz_oxide 0.8.9 (MIT OR Zlib OR Apache-2.0) https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide
 miniz_oxide 0.9.1 (MIT OR Zlib OR Apache-2.0) https://github.com/Frommi/miniz_oxide/tree/master/miniz_oxide
 moxcms 0.8.2 (BSD-3-Clause OR Apache-2.0) https://github.com/awxkee/moxcms.git
@@ -262,6 +292,7 @@ sha2 0.10.9 (MIT OR Apache-2.0) https://github.com/RustCrypto/hashes
 sha2 0.11.3 (MIT OR Apache-2.0) https://github.com/RustCrypto/hashes
 simd-adler32 0.3.10 (MIT) https://github.com/mcountryman/simd-adler32
 simdutf8 0.1.5 (MIT OR Apache-2.0) https://github.com/rusticstuff/simdutf8
+similar 3.3.0 (Apache-2.0) https://github.com/mitsuhiko/similar
 skrifa 0.49.0 (MIT OR Apache-2.0) https://github.com/googlefonts/fontations
 smallvec 1.16.7 (MIT OR Apache-2.0) https://github.com/smallvec/smallvec
 smol_str 0.2.2 (MIT OR Apache-2.0) https://github.com/rust-analyzer/smol_str
@@ -377,6 +408,7 @@ enum-map 3.1.0: MIT OR Apache-2.0; Luna Borowska <luna@borowska.pw>
 enum-map-derive 1.0.1: MIT OR Apache-2.0; Luna Borowska <luna@borowska.pw>
 epaint 0.38.1: MIT OR Apache-2.0; Emil Ernerfeldt <emil.ernerfeldt@gmail.com>
 lzma-rust 0.1.7: Apache-2.0; see repository
+meshopt 0.7.0: MIT OR Apache-2.0; Graham Wihlidal <graham@wihlidal.ca>
 nt-time 0.8.1: Apache-2.0 OR MIT; Shun Sakai <sorairolake@protonmail.ch>
 profiling 1.0.18: MIT OR Apache-2.0; Philip Degarmo <aclysma@gmail.com>
 spirv 0.4.0+sdk-1.4.341.0: Apache-2.0; Lei Zhang <antiagainst@gmail.com>
@@ -633,7 +665,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 ====================================================================================================
-aes 0.8.4, aes 0.9.4, ahash 0.8.17, arrayvec 0.7.9, base64 0.22.1, bit-set 0.10.0, bit-set 0.6.0, bit-vec 0.7.0, bit-vec 0.9.1, bitflags 2.13.2, block-buffer 0.10.4, block-buffer 0.12.3, block-padding 0.3.3, bytemuck 1.25.2, bytemuck_derive 1.12.1, bzip2 0.4.4, bzip2 0.6.1, bzip2-sys 0.1.13+1.0.8, cbc 0.1.2, cfg-if 1.0.5, chardetng 1.0.0, cipher 0.4.4, cipher 0.5.2, claxon 0.4.3, cmov 0.5.4, codespan-reporting 0.13.1, const-oid 0.10.3, core_detect 1.0.0, cpal 0.18.2, cpubits 0.1.1, cpufeatures 0.2.17, cpufeatures 0.3.2, crossbeam-deque 0.8.8, crossbeam-epoch 0.9.21, crossbeam-utils 0.8.23, crypto-common 0.1.7, crypto-common 0.2.2, ctutils 0.4.9, digest 0.10.7, digest 0.11.3, document-features 0.2.12, either 1.19.0, encoding_rs 0.8.44, equivalent 1.0.3, euclid 0.22.14, filetime 0.2.30, filetime_creation 0.2.0, flate2 1.1.11, gif 0.14.2, glow 0.17.0, hashbrown 0.16.1, hashbrown 0.17.2, heck 0.5.0, hmac 0.13.0, hybrid-array 0.4.16, indexmap 2.15.0, inout 0.1.4, inout 0.2.6, itertools 0.15.0, khronos-egl 6.0.0, kurbo 0.13.2, lazy_static 1.5.1, lock_api 0.4.14, log 0.4.35, lzma-rust2 0.26.1, md-5 0.11.0, multiversion_no_op 1.0.0, nohash-hasher 0.2.0, num-bigint 0.4.8, num-complex 0.4.6, num-integer 0.1.47, num-rational 0.4.2, num-traits 0.2.19, once_cell 1.21.4, parking_lot 0.12.5, parking_lot_core 0.9.12, pbkdf2 0.13.0, peniko 0.6.1, png 0.18.1, pollster 1.0.3, polycool 0.4.0, presser 0.3.1, primal-check 0.3.4, rars 0.13.6, rayon 1.12.0, rayon-core 1.13.0, regex-lite 0.1.9, renderdoc-sys 1.1.0, rustc-hash 1.1.0, scopeguard 1.2.0, self_cell 1.3.0, sevenz-rust 0.6.1, sha1 0.11.0, sha2 0.10.9, sha2 0.11.3, smallvec 1.16.7, smol_str 0.2.2, stable_deref_trait 1.2.1, static_assertions 1.1.0, tar 0.4.47, unicode-properties 0.1.5, unicode-segmentation 1.14.0, unicode-width 0.2.3, uuid 1.29.3, weezl 0.1.12, zeroize 1.9.2, zeroize_derive 1.5.0, zune-core 0.5.5, zune-jpeg 0.5.17
+aes 0.8.4, aes 0.9.4, ahash 0.8.17, arrayvec 0.7.9, base64 0.22.1, bit-set 0.10.0, bit-set 0.6.0, bit-vec 0.7.0, bit-vec 0.9.1, bitflags 2.13.2, block-buffer 0.10.4, block-buffer 0.12.3, block-padding 0.3.3, bytemuck 1.25.2, bytemuck_derive 1.12.1, bzip2 0.4.4, bzip2 0.6.1, bzip2-sys 0.1.13+1.0.8, cbc 0.1.2, cfg-if 1.0.5, chardetng 1.0.0, cipher 0.4.4, cipher 0.5.2, claxon 0.4.3, cmov 0.5.4, codespan-reporting 0.13.1, const-oid 0.10.3, core_detect 1.0.0, cpal 0.18.2, cpubits 0.1.1, cpufeatures 0.2.17, cpufeatures 0.3.2, crossbeam-deque 0.8.8, crossbeam-epoch 0.9.21, crossbeam-utils 0.8.23, crypto-common 0.1.7, crypto-common 0.2.2, ctutils 0.4.9, digest 0.10.7, digest 0.11.3, document-features 0.2.12, either 1.19.0, encoding_rs 0.8.44, equivalent 1.0.3, euclid 0.22.14, filetime 0.2.30, filetime_creation 0.2.0, flate2 1.1.11, gif 0.14.2, glow 0.17.0, hashbrown 0.16.1, hashbrown 0.17.2, heck 0.5.0, hmac 0.13.0, hybrid-array 0.4.16, indexmap 2.15.0, inout 0.1.4, inout 0.2.6, itertools 0.15.0, khronos-egl 6.0.0, kurbo 0.13.2, lazy_static 1.5.1, lock_api 0.4.14, log 0.4.35, lzma-rust2 0.26.1, md-5 0.11.0, multiversion_no_op 1.0.0, nohash-hasher 0.2.0, num-bigint 0.4.8, num-complex 0.4.6, num-integer 0.1.47, num-rational 0.4.2, num-traits 0.2.19, once_cell 1.21.4, parking_lot 0.12.5, parking_lot_core 0.9.12, pbkdf2 0.13.0, peniko 0.6.1, png 0.18.1, pollster 1.0.3, polycool 0.4.0, presser 0.3.1, primal-check 0.3.4, rars 0.13.6, rayon 1.12.0, rayon-core 1.13.0, regex-lite 0.1.9, renderdoc-sys 1.1.0, rustc-hash 1.1.0, scopeguard 1.2.0, self_cell 1.3.0, sevenz-rust 0.6.1, sha1 0.11.0, sha2 0.10.9, sha2 0.11.3, similar 3.3.0, smallvec 1.16.7, smol_str 0.2.2, stable_deref_trait 1.2.1, static_assertions 1.1.0, tar 0.4.47, unicode-properties 0.1.5, unicode-segmentation 1.14.0, unicode-width 0.2.3, uuid 1.29.3, weezl 0.1.12, zeroize 1.9.2, zeroize_derive 1.5.0, zune-core 0.5.5, zune-jpeg 0.5.17
 ====================================================================================================
 
 Apache License
@@ -4250,6 +4282,30 @@ CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
+
+====================================================================================================
+float-cmp 0.10.0
+====================================================================================================
+
+Copyright (c) 2014-2020 Optimal Computing (NZ) Ltd
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of
+this software and associated documentation files (the "Software"), to deal in
+the Software without restriction, including without limitation the rights to
+use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
+of the Software, and to permit persons to whom the Software is furnished to do
+so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
+IN THE SOFTWARE.
 
 ====================================================================================================
 foldhash 0.2.0

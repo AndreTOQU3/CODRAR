@@ -20,7 +20,7 @@ $out = "$PWD\pacotes"
 $files = "$target\pacote"
 if (Test-Path $files) { Remove-Item $files -Recurse }
 New-Item -ItemType Directory -Force $out, $files | Out-Null
-Copy-Item "$target\release\CODRAR.exe", 'README.md', 'README.pt-BR.md', 'THIRD-PARTY.txt' $files
+Copy-Item "$target\release\CODRAR.exe", 'README.md', 'README.pt-BR.md', 'MANUAL.md', 'MANUAL.pt-BR.md', 'THIRD-PARTY.txt' $files
 Copy-Item LICENSE "$files\LICENSE.txt"
 
 Copy-Item "$target\release\codrar-cli.exe" $files

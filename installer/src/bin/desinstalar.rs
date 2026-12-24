@@ -4,7 +4,7 @@ use instalador::{EXE, UNINSTALLER, dialog, folder, is_ours, shortcuts, tr, unreg
 use std::path::Path;
 use std::{env, fs, io, process};
 
-const FILES: [&str; 5] = [EXE, "LICENSE.txt", "THIRD-PARTY.txt", "README.md", "README.pt-BR.md"];
+const FILES: [&str; 7] = [EXE, "LICENSE.txt", "THIRD-PARTY.txt", "README.md", "README.pt-BR.md", "MANUAL.md", "MANUAL.pt-BR.md"];
 
 fn remove(dir: &Path) -> io::Result<()> {
     let gone = |path: &Path| match fs::remove_file(path) {
