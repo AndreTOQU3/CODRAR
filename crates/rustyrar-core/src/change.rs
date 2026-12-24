@@ -6,7 +6,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
+use codrar_formats::fastfile::Game;
 use codrar_formats::image::Image;
+use codrar_formats::mesh::rig::Fit;
 use codrar_formats::lang::tr;
 use codrar_formats::audio::Pcm;
 use codrar_formats::{iwi, sound, t};
@@ -18,6 +20,7 @@ use crate::model::ArchiveFormat;
 use crate::pending;
 use crate::progress::{CancelToken, ProgressTracker};
 use crate::security::normalize_archive_entry_path;
+use crate::sounds::{NewSound, Tune};
 
 /// O que fazer com os itens do pacote que têm o mesmo nome de um arquivo novo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -39,6 +42,20 @@ pub struct ChangeOptions {
     pub placed: Vec<(PathBuf, String)>,
     /// Itens e pastas do pacote que saem dele.
     pub remove: Vec<String>,
+    /// Itens e pastas do pacote que mudam de nome: o caminho de agora e o novo. Não se junta com outras mudanças.
+    pub rename: Vec<(String, String)>,
+    /// Áudios que viram sons novos de um .ff. Também não se juntam com outras mudanças.
+    pub sounds: Vec<NewSound>,
+    /// Mudanças em como os sons de um .ff tocam.
+    pub tunes: Vec<Tune>,
+    /// Sons do pacote que ficam mais altos ou mais baixos, e quantas vezes. O próprio áudio muda.
+    pub louder: Vec<(String, f32)>,
+    /// Itens de outro .ff que entram neste, com tudo o que eles usam. Também não se juntam com outras mudanças.
+    pub graft: Option<Graft>,
+    /// Um .glb que vira um modelo novo de um .ff, com material e textura. Também não se junta com outras mudanças.
+    pub model: Option<NewModel>,
+    /// Arquivos .ipak, sem a extensão, que o jogo passa a ler com este .ff do BO2.
+    pub read: Vec<String>,
     /// Pasta do pacote que recebe os arquivos. Vazia é a raiz.
     pub folder: String,
     /// Os arquivos ficam nessa pasta mesmo que outra tenha um item com o mesmo nome.
@@ -55,6 +72,87 @@ pub struct ChangeOptions {
     pub backup: bool,
     /// Arquivo que recebe a versão nova. O original não muda até `apply_package`. Sem ele, a mudança vale na hora.
     pub into: Option<PathBuf>,
+    /// Jogo de um .iwd que ainda não tem imagens nem sons que digam qual é.
+    pub game: Option<Game>,
+}
+
+/// Um modelo feito em outro programa, ou de outro jogo, que entra num .ff com os materiais e as texturas dele.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewModel {
+    /// Um .glb, ou o .ff que tem o modelo `item`.
+    pub glb: PathBuf,
+    /// O modelo de outro .ff, como xmodel/nome.json. Ele vem com os ossos dele, e os materiais são convertidos.
+    pub item: Option<String>,
+    pub name: String,
+    /// Quantas unidades do jogo vale cada unidade do arquivo.
+    pub scale: f32,
+    /// Perto de quantos triângulos ele deve ter, se vier com mais.
+    pub faces: usize,
+    /// Põe os pés do modelo no ponto em que o jogo o cria, e a frente dele para onde o jogo aponta.
+    pub upright: bool,
+    /// Põe junto um script que cerca o modelo com caixas invisíveis, para o jogador não passar por dentro. Só no BO2.
+    pub solid: bool,
+    /// Põe no lugar do modelo que já tem este nome, em vez de recusar.
+    pub replace: bool,
+    /// A pasta do jogo: dela sai um material comum que serve de modelo, se o .ff não tem um.
+    pub game: Option<PathBuf>,
+    /// Usa os ossos do modelo que ele troca, para as animações continuarem. É experimental.
+    pub bones: Option<Fit>,
+}
+
+impl NewModel {
+    /// Os níveis que o programa oferece, do mais bonito para o mais leve.
+    pub const FACES: [usize; 3] = [60_000, 30_000, 10_000];
+    /// Os mesmos níveis para um modelo com ossos.
+    pub const LIMBS: [usize; 3] = [30_000, 10_000, 5_000];
+
+    /// O modelo como ele vai entrar, ainda com todos os triângulos e sem os ossos do jogo, com as texturas para mostrá-lo.
+    pub fn read(&self) -> Result<crate::scene::Scene, RustyRarError> {
+        Ok(cod_fmt::read_model(self, &|_| false)?.scene(&self.glb))
+    }
+
+    /// Os nomes dos materiais de um .glb, sem ler o resto do arquivo.
+    pub fn materials(glb: &Path) -> Option<Vec<String>> {
+        use std::io::Read;
+        let mut f = std::fs::File::open(glb).ok()?;
+        let mut head = [0; 20];
+        f.read_exact(&mut head).ok()?;
+        let n = u32::from_le_bytes(head[12..16].try_into().ok()?);
+        let mut json = Vec::new();
+        f.take(n.into()).read_to_end(&mut json).ok()?;
+        let v: serde_json::Value = serde_json::from_slice(&json).ok()?;
+        Some(v["materials"].as_array().into_iter().flatten().map(|m| m["name"].as_str().unwrap_or_default().to_owned()).collect())
+    }
+
+    /// O nome precisa ser como os do jogo, e o tamanho, um que exista.
+    pub fn check(&self) -> Result<(), RustyRarError> {
+        let n = &self.name;
+        if n.is_empty() || n.len() > 48 || !n.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_') {
+            return Err(RustyRarError::Other(tr("O nome do modelo só pode ter letras minúsculas sem acento, números e _, até 48 letras.", "The model name can only have lowercase letters without accents, numbers and _, up to 48 letters.").into()));
+        }
+        if !(self.scale.is_finite() && self.scale > 0.0) {
+            return Err(RustyRarError::Other(tr("O tamanho do modelo precisa ser maior que zero.", "The model size must be greater than zero.").into()));
+        }
+        Ok(())
+    }
+}
+
+/// Itens a trazer de outro .ff do mesmo jogo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Graft {
+    pub from: PathBuf,
+    pub items: Vec<String>,
+}
+
+/// Se itens de um .ff podem passar para outro sem virar arquivos no caminho.
+pub fn can_graft(from: &Path, to: &Path, items: &[String]) -> bool {
+    let game = |p: &Path| codrar_formats::fastfile::detect(&pending::live(p)).ok();
+    let (Some(a), Some(b)) = (game(from), game(to)) else { return false };
+    let stays = |i: &String| {
+        let kind = i.split('/').next().unwrap_or_default().to_lowercase();
+        crate::formats::fastfile::stays(&kind) || kind == "sound" && a != Game::WorldAtWar
+    };
+    a == b && !items.iter().any(stays)
 }
 
 /// Os itens de um pacote de onde vieram os arquivos extraídos. `moved` diz o caminho com que cada arquivo, ou
@@ -141,6 +239,7 @@ pub(crate) struct Job<'a> {
     pub out: &'a Path,
     pub tracker: &'a ProgressTracker,
     pub cancel: &'a CancelToken,
+    pub game: Option<Game>,
 }
 
 impl Job<'_> {
@@ -218,6 +317,18 @@ impl Report {
         if !self.notes.contains(&text) {
             self.notes.push(text);
         }
+    }
+
+    /// O que muda num .ff do BO2 que tinha a assinatura do jogo.
+    pub fn unsigned(&mut self) {
+        self.note(tr(
+            "O .ff novo não tem a assinatura digital do jogo, que só a produtora pode fazer. O Plutonium aceita, mas o Black Ops II original recusa.",
+            "The new .ff does not have the game's digital signature, which only the publisher can create. Plutonium accepts it, but the original Black Ops II refuses it.",
+        ));
+        self.note(tr(
+            "Não mude o nome deste .ff pelo Windows: ele só abre com o nome que tem agora. Para renomear, use Ferramentas > Renomear pacote.",
+            "Do not rename this .ff in Windows: it only opens under its current name. To rename it, use Tools > Rename package.",
+        ));
     }
 
     pub fn count(&mut self, replaced: bool) {
@@ -343,6 +454,7 @@ impl Drop for Staged {
     fn drop(&mut self) {
         if self.1 {
             let _ = fs::remove_file(&self.0);
+            let _ = fs::remove_dir_all(pending::companions(&self.0));
         }
     }
 }
@@ -408,11 +520,27 @@ pub fn change_package(opts: &ChangeOptions, tracker: &ProgressTracker, cancel: &
         return refuse(tr("Este pacote está marcado como somente leitura no Windows.", "This package is marked as read-only in Windows."));
     }
     let remove: HashSet<String> = opts.remove.iter().map(|r| r.replace('\\', "/").trim_end_matches('/').to_owned()).collect();
-    let (mut items, _) = if opts.inputs.is_empty() && !(remove.is_empty() && opts.placed.is_empty()) { Default::default() } else { collect_input_items(&opts.inputs)? };
+    let inside = !(opts.rename.is_empty() && opts.sounds.is_empty() && opts.tunes.is_empty() && opts.graft.is_none() && opts.model.is_none() && opts.read.is_empty());
+    let (mut items, _) = if opts.inputs.is_empty() && (inside || !remove.is_empty() || !opts.placed.is_empty() || !opts.louder.is_empty()) { Default::default() } else { collect_input_items(&opts.inputs)? };
     for (file, place) in &opts.placed {
         items.push(InputItem { disk_path: file.clone(), archive_path: normalize_archive_entry_path(place)?, is_dir: false, size: fs::metadata(file)?.len() });
     }
-    if remove.is_empty() && (!items.iter().any(|i| !i.is_dir) && matches!(format, ArchiveFormat::Ipak | ArchiveFormat::SoundBank | ArchiveFormat::FastFile) || items.is_empty()) {
+    let work = crate::tools::TempDir::new()?;
+    for (i, (entry, gain)) in opts.louder.iter().enumerate() {
+        cancel.check()?;
+        tracker.set_current_file(entry.clone());
+        if !matches!(extension(entry).as_str(), "wav" | "flac") {
+            return Err(RustyRarError::Other(t!("{entry} não pode mudar de volume dentro do pacote. Salve o som em WAV e insira de novo.", "{entry} cannot change its volume inside the package. Save the sound as WAV and insert it again.")));
+        }
+        let data = crate::read_entry(&path, entry, opts.password.as_deref(), usize::MAX - 1)?.0;
+        let pcm = codrar_formats::audio::decode(&data)?.into_pcm()?.louder(*gain);
+        // No pacote, a extensão continua a mesma.
+        let flac = extension(entry) == "flac";
+        let file = work.path().join(format!("{i}.{}", if flac { "flac" } else { "wav" }));
+        fs::write(&file, if flac { pcm.to_flac() } else { pcm.to_wav() })?;
+        items.push(InputItem { size: fs::metadata(&file)?.len(), disk_path: file, archive_path: normalize_archive_entry_path(entry)?, is_dir: false });
+    }
+    if remove.is_empty() && !inside && (!items.iter().any(|i| !i.is_dir) && matches!(format, ArchiveFormat::Ipak | ArchiveFormat::SoundBank | ArchiveFormat::FastFile) || items.is_empty()) {
         return refuse(tr("Não há arquivos para inserir.", "There are no files to insert."));
     }
     let real = |p: &Path| fs::canonicalize(p).ok();
@@ -428,7 +556,7 @@ pub fn change_package(opts: &ChangeOptions, tracker: &ProgressTracker, cancel: &
     let mut stay: HashSet<String> = opts.stay.iter().cloned().collect();
     let mut skipped = Vec::new();
     while opts.existing != Existing::Replace && items.iter().any(|i| !i.is_dir) {
-        let job = Job { path: &source, items: &items, folder: &folder, exact: opts.exact, keep_text: opts.keep_text, skip, remove: &remove, stay: &stay, password, out: &staged.0, tracker, cancel };
+        let job = Job { path: &source, items: &items, folder: &folder, exact: opts.exact, keep_text: opts.keep_text, skip, remove: &remove, stay: &stay, password, out: &staged.0, tracker, cancel, game: opts.game };
         let mut found = match format {
             ArchiveFormat::Zip => zip_fmt::existing(&job, path.extension().is_some_and(|e| e.eq_ignore_ascii_case("iwd")))?,
             ArchiveFormat::SevenZ => Found::by_path(&job, true)?,
@@ -465,8 +593,13 @@ pub fn change_package(opts: &ChangeOptions, tracker: &ProgressTracker, cancel: &
         }
         break;
     }
-    let job = Job { path: &source, items: &items, folder: &folder, exact: opts.exact, keep_text: opts.keep_text, skip, remove: &remove, stay: &stay, password, out: &staged.0, tracker, cancel };
+    let job = Job { path: &source, items: &items, folder: &folder, exact: opts.exact, keep_text: opts.keep_text, skip, remove: &remove, stay: &stay, password, out: &staged.0, tracker, cancel, game: opts.game };
     let report = match format {
+        _ if !opts.rename.is_empty() => crate::rename::rename(&job, format, &opts.rename)?,
+        _ if let Some(g) = &opts.graft => cod_fmt::graft(&job, format, g, opts.existing)?,
+        _ if let Some(m) = &opts.model => cod_fmt::add_model(&job, format, m)?,
+        _ if !opts.read.is_empty() => cod_fmt::read_more(&job, format, &opts.read)?,
+        _ if inside => cod_fmt::change_sounds(&job, format, &opts.sounds, &opts.tunes)?,
         ArchiveFormat::Zip => zip_fmt::change(&job, path.extension().is_some_and(|e| e.eq_ignore_ascii_case("iwd")))?,
         ArchiveFormat::SevenZ => sevenz_fmt::change(&job)?,
         ArchiveFormat::Tar | ArchiveFormat::TarGz | ArchiveFormat::TarZst => tar_fmt::change(&job, format)?,
@@ -482,6 +615,8 @@ pub fn change_package(opts: &ChangeOptions, tracker: &ProgressTracker, cancel: &
         if stamp(&source)? != before {
             return refuse(tr("Outro programa mudou este pacote durante a inserção. Nada foi gravado.", "Another program changed this package during the insertion. Nothing was written."));
         }
+        // O que acompanhava a versão anterior segue com a nova.
+        pending::carry(&source, &staged.0)?;
         if opts.into.is_some() {
             staged.1 = false;
             summary.stamp = (source == path).then_some(before);
@@ -489,6 +624,7 @@ pub fn change_package(opts: &ChangeOptions, tracker: &ProgressTracker, cancel: &
             pending::set(&path, opts.into.clone());
         } else {
             cod_fmt::close();
+            pending::place(&staged.0, &path, opts.backup, None, tracker, cancel)?;
             summary.backup = swap(&path, &staged.0, opts.backup)?;
             // O arquivo já tem também o que estava por aplicar.
             pending::set(&path, None);

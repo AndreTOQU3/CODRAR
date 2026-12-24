@@ -1,7 +1,9 @@
 //! Preferências em %APPDATA%\CODRAR\config.json.
 use crate::theme::Theme;
+use rustyrar_core::cod::fastfile::Game;
 use rustyrar_core::cod::lang;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
@@ -13,11 +15,25 @@ pub enum Language {
     Ingles,
 }
 
+/// Se vale o limite do BO2 para os nomes e os textos de um script.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Scripts {
+    /// Até 64 KB, como no jogo.
+    #[default]
+    Vanilla,
+    /// Sem limite.
+    Modern,
+}
+
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(default)]
 pub struct Config {
     pub recent: Vec<PathBuf>,
     pub folder: Option<PathBuf>,
+    /// A pasta do último projeto de mod.
+    pub project: Option<PathBuf>,
+    /// Onde está cada jogo. É guardado quando a pessoa abre um pacote dele.
+    pub games: BTreeMap<Game, PathBuf>,
     pub volume: f32,
     pub autoplay: bool,
     pub repeat: bool,
@@ -29,13 +45,18 @@ pub struct Config {
     pub theme: Theme,
     /// Filtros e busca só na pasta aberta do pacote, e não nele inteiro.
     pub focus: bool,
+    pub scripts: Scripts,
     /// Na prévia de um script, mostra os bytes compilados.
     pub show_compiled: bool,
-    /// Sem ele, inserir, apagar, copiar, colar, recortar, desfazer e refazer não funcionam.
+    /// Sem ele, inserir, renomear, apagar, copiar, colar, recortar, desfazer e refazer não funcionam.
     pub edit_mode: bool,
     /// Sugere funções e palavras enquanto a pessoa escreve no editor.
     pub autocomplete: bool,
-    /// Avisa antes de inserir, colar, recortar ou apagar itens de um pacote.
+    /// Mostra as tabelas .csv em grade no editor.
+    pub grid: bool,
+    /// Mostra as armas em campos no editor.
+    pub fields: bool,
+    /// Avisa antes de inserir, renomear, colar, recortar ou apagar itens de um pacote, e antes de mudar os sons dele.
     pub warn_insert: bool,
     /// Pergunta antes de substituir itens de um pacote. Sem isso, eles são trocados direto.
     pub warn_replace: bool,
@@ -52,6 +73,8 @@ impl Default for Config {
         Self {
             recent: Vec::new(),
             folder: None,
+            project: None,
+            games: BTreeMap::new(),
             volume: 0.8,
             autoplay: false,
             repeat: false,
@@ -61,9 +84,12 @@ impl Default for Config {
             language: Language::Automatico,
             theme: Theme::Roxo,
             focus: false,
+            scripts: Scripts::Vanilla,
             show_compiled: false,
             edit_mode: false,
             autocomplete: true,
+            grid: true,
+            fields: true,
             warn_insert: true,
             warn_replace: true,
             warn_apply: true,
@@ -73,8 +99,13 @@ impl Default for Config {
     }
 }
 
+/// Onde o CODRAR guarda o que é dele.
+pub fn folder() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("CODRAR"))
+}
+
 fn file() -> Option<PathBuf> {
-    Some(PathBuf::from(std::env::var_os("APPDATA")?).join("CODRAR").join("config.json"))
+    Some(folder()?.join("config.json"))
 }
 
 impl Config {
@@ -88,6 +119,9 @@ impl Config {
             Language::Ingles => true,
         });
     }
+    pub fn apply_scripts(&self) {
+        rustyrar_core::gsc::set_modern(self.scripts == Scripts::Modern);
+    }
     pub fn save(&self) {
         if let (Some(p), Ok(data)) = (file(), serde_json::to_vec_pretty(self)) {
             let _ = p.parent().map(std::fs::create_dir_all);
@@ -98,7 +132,7 @@ impl Config {
         self.recent.retain(|p| p != path);
         self.recent.insert(0, path.to_path_buf());
         self.recent.truncate(8);
-        self.folder = path.parent().map(Path::to_path_buf);
+        self.folder = if path.is_dir() { Some(path.to_path_buf()) } else { path.parent().map(Path::to_path_buf) };
         self.save();
     }
 }

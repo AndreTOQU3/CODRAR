@@ -1,6 +1,7 @@
 //! As abas do editor: os textos abertos, qual deles aparece, a fila de leitura e o que vem depois de salvar.
 use crate::app::{App, Dialog, Kind, file_name};
 use crate::editor::Editor;
+use crate::find::Find;
 use crate::suggest::Scripts;
 use crate::theme;
 use crate::views::icon_color;
@@ -27,6 +28,10 @@ pub struct Tabs {
     pub scripts: Vec<Scripts>,
     /// O que fazer quando os textos com estes números estiverem salvos.
     pub after: Option<(Vec<u64>, After)>,
+    /// A barra de localizar e substituir.
+    pub find: Find,
+    /// O trecho a mostrar quando este texto abrir: o pacote, o item, a linha e a coluna, e quantas letras.
+    pub goto: Option<(PathBuf, Option<String>, (usize, usize), usize)>,
     last: u64,
 }
 

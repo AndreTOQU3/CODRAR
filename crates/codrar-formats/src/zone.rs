@@ -1,5 +1,11 @@
 //! Leitura completa de uma zona (.ff descompactado) e conversão de qualquer recurso em texto JSON.
 //! A ordem de leitura segue o carregador do OpenAssetTools (GPL-3.0), com ponteiros de 32 bits.
+mod locate;
+mod voices;
+
+pub use locate::{Map, NewName, Spot, named_script};
+pub use voices::{Alias, Play, Sound, Tune, voices};
+
 use crate::fastfile::Game;
 use crate::lang::tr;
 use crate::schema::{self, BlockKind, Expr, Fmt, Kind, Member, Mod, Op, Schema, Ty};
@@ -18,6 +24,9 @@ const OFF_MASK: u32 = (1 << OFF_BITS) - 1;
 /// O bloco temporário guarda aqui todos os recursos, sem reaproveitar espaço.
 const TEMP: usize = 0;
 
+/// Passando disto, o bloco temporário continua num bloco que a zona não usa: os 29 bits não dão conta das imagens de um mod grande.
+const TEMP_FULL: usize = 384 << 20;
+
 /// Avisa o andamento em bytes lidos e total. Devolver `false` cancela.
 pub type Progress<'a> = &'a (dyn Fn(u64, u64) -> bool + Sync);
 
@@ -30,6 +39,10 @@ pub struct Asset {
     addr: u32,
     /// Recursos abertos durante a leitura deste, para saber o que é dele.
     owner: usize,
+    /// Quanto ele ocupa no arquivo descompactado, sem contar os recursos que ele usa.
+    pub size: u64,
+    /// Os recursos que ele usa diretamente.
+    pub uses: Vec<usize>,
 }
 
 struct Memory {
@@ -223,11 +236,11 @@ impl Mod {
     }
 }
 
-/// Um som da zona que dá lugar a outro.
+/// Um som ou um texto da zona que dá lugar a outro.
 pub struct Swap {
     /// Trecho do arquivo da zona com a tabela de busca, se houver, e os dados do som.
     pub from: std::ops::Range<usize>,
-    /// Tamanho da tabela, que não existe no som novo.
+    /// Tamanho da tabela, que não existe no som novo. Um texto não tem.
     pub table: usize,
     pub data: Vec<u8>,
 }
@@ -246,6 +259,17 @@ struct Shift {
     reads: Vec<Vec<(usize, usize)>>,
     /// Ponteiros a corrigir no arquivo.
     links: Vec<(usize, u32)>,
+    /// Os ponteiros que levam a cada texto, na ordem de leitura, e onde a leitura estava em cada um.
+    texts: HashMap<u32, Vec<Use>>,
+    uses: usize,
+}
+
+/// Um ponteiro para um texto: onde ele está, onde a leitura do arquivo estava, e a ordem dele entre todos.
+#[derive(Clone, Copy)]
+struct Use {
+    slot: u32,
+    at: usize,
+    order: usize,
 }
 
 struct Loader<'a> {
@@ -260,17 +284,33 @@ struct Loader<'a> {
     assets: Vec<Asset>,
     owner: usize,
     owners: usize,
+    /// O que cada recurso aberto ocupa, e o endereço dos que ele usa.
+    sizes: Vec<u64>,
+    uses: Vec<(usize, u32)>,
     /// Aceita blocos maiores do que o cabeçalho diz.
     grow: bool,
+    /// O bloco em que o temporário está agora, e os que ele ainda pode ocupar.
+    temp: usize,
+    spare: Vec<usize>,
     shift: Option<Shift>,
 }
 
 impl Loader<'_> {
     fn block(&self) -> usize {
+        match self.top() {
+            TEMP => self.temp,
+            b => b,
+        }
+    }
+
+    fn top(&self) -> usize {
         *self.stack.last().unwrap_or(&TEMP)
     }
 
     fn alloc(&mut self, align: u32) -> Result<u32> {
+        if self.top() == TEMP && self.pos[self.temp] > TEMP_FULL {
+            self.temp = self.spare.pop().unwrap_or(self.temp);
+        }
         let b = self.block();
         let align = align.max(1) as usize;
         self.pos[b] = self.pos[b].div_ceil(align) * align;
@@ -319,14 +359,15 @@ impl Loader<'_> {
             return bad(tr("Leitura fora de ordem na zona", "Out of order read in the zone"));
         }
         let end = at + len;
-        if b == TEMP {
+        if self.top() == TEMP {
+            ensure(end <= OFF_MASK as usize + 1, tr("Zona grande demais", "Zone is too large"))?;
             self.mem.blocks[b].resize(end, 0);
         } else if end > self.mem.blocks[b].len() && self.grow {
             self.mem.blocks[b].resize(end, 0);
         } else if end > self.mem.blocks[b].len() {
             return bad(t!("O bloco {b} da zona estourou", "Zone block {b} overflowed"));
         }
-        match self.mem.schema.blocks[b] {
+        match self.mem.schema.blocks[self.top()] {
             BlockKind::Runtime => {}
             BlockKind::Delay => return bad(tr("Bloco adiado com dados", "Delayed block with data")),
             _ => {
@@ -352,6 +393,7 @@ impl Loader<'_> {
                     }
                 }
                 self.at += len;
+                self.sizes[self.owner] += len as u64;
             }
         }
         self.pos[b] = end;
@@ -373,6 +415,11 @@ impl Loader<'_> {
             self.mem.set(slot, a + 1)?;
         } else {
             self.link(slot, v)?;
+        }
+        let v = self.mem.u32(slot)?;
+        if let Some(s) = self.shift.as_mut().filter(|_| v != 0) {
+            s.uses += 1;
+            s.texts.entry(v - 1).or_default().push(Use { slot, at: self.at, order: s.uses });
         }
         Ok(())
     }
@@ -414,7 +461,7 @@ impl Loader<'_> {
             FOLLOW | INSERT => {
                 let s = &self.mem.schema.structs[st];
                 // A tabela de textos do WaW é o único recurso fora do bloco temporário.
-                let block = s.block.unwrap_or_else(|| self.block());
+                let block = s.block.unwrap_or_else(|| self.top());
                 self.stack.push(block);
                 let align = match &s.alloc {
                     Some(e) => self.mem.eval(e, &self.cur)? as u32,
@@ -423,11 +470,13 @@ impl Loader<'_> {
                 let a = self.alloc(align)?;
                 let hole = if v == INSERT { Some(self.insert()?) } else { None };
                 self.owners += 1;
+                self.sizes.push(0);
                 let outside = std::mem::replace(&mut self.owner, self.owners);
                 self.structure(st, a, true)?;
                 self.stack.pop();
                 self.register(st, a)?;
                 self.owner = outside;
+                self.uses.push((outside, a));
                 self.mem.set(slot, a + 1)?;
                 if let Some(h) = hole {
                     self.mem.set(h, a + 1)?;
@@ -437,6 +486,7 @@ impl Loader<'_> {
                 let v = self.link(slot, v)?;
                 let v = self.mem.u32(v - 1)?;
                 self.mem.set(slot, v)?;
+                self.uses.extend(v.checked_sub(1).map(|a| (self.owner, a)));
             }
         }
         Ok(())
@@ -447,7 +497,7 @@ impl Loader<'_> {
         let Some(kind) = self.kind_of.get(&st).and_then(|k| schema.kinds.get(k)) else { return Ok(()) };
         let name = title(&self.mem, kind, addr)?;
         let reference = name.starts_with(',');
-        self.assets.push(Asset { kind: &kind.name, name: name.trim_start_matches(',').to_owned(), reference, st, addr, owner: self.owner });
+        self.assets.push(Asset { kind: &kind.name, name: name.trim_start_matches(',').to_owned(), reference, st, addr, owner: self.owner, size: 0, uses: vec![] });
         Ok(())
     }
 
@@ -538,7 +588,7 @@ impl Loader<'_> {
                         return self.asset_ptr(st, addr);
                     }
                 }
-                let kind = schema.blocks[self.block()];
+                let kind = schema.blocks[self.top()];
                 if m.reusable && kind == BlockKind::Temp && v < INSERT {
                     let v = self.link(addr, v)?;
                     let v = self.mem.u32(v - 1)?;
@@ -707,7 +757,9 @@ impl Zone {
         }
         let (mut out, mut at, mut places) = (Vec::with_capacity(data.len() + swaps.iter().map(|s| s.data.len()).sum::<usize>()), 0, Vec::new());
         for s in &swaps {
-            ensure(at <= s.from.start && s.from.start + s.table < s.from.end && !s.data.is_empty(), tr("O som não está onde deveria na zona", "The sound is not where it should be in the zone"))?;
+            // Um trecho vazio é um texto que entra onde só havia um ponteiro.
+            let size = s.table < s.from.len() || s.table == 0 && s.from.is_empty();
+            ensure(at <= s.from.start && size && !s.data.is_empty(), tr("O som não está onde deveria na zona", "The sound is not where it should be in the zone"))?;
             out.extend(slice(&base, at, s.from.start - at)?);
             places.push((out.len()..out.len() + s.data.len(), s.table, s.from.len() - s.table));
             out.extend(&s.data);
@@ -716,7 +768,7 @@ impl Zone {
         out.extend(slice(&base, at, base.len() - at)?);
         drop(base);
         let n = schema::of(game).blocks.len();
-        let shift = Shift { swaps: places, used: 0, pos: vec![0; n], moved: vec![vec![]; n], reads: vec![vec![]; n], links: vec![] };
+        let shift = Shift { swaps: places, used: 0, pos: vec![0; n], moved: vec![vec![]; n], reads: vec![vec![]; n], links: vec![], texts: HashMap::new(), uses: 0 };
         let (_, shift, pos) = Self::start(game, &out, true, Some(shift), &|_, _| true)?;
         let Some(s) = shift.filter(|s| s.used == s.swaps.len()) else { return bad(tr("O som não está onde deveria na zona", "The sound is not where it should be in the zone")) };
         for (at, v) in s.links {
@@ -773,6 +825,8 @@ impl Zone {
             let e = kind_of.entry(k.st).or_insert(id);
             *e = (*e).max(id);
         }
+        // Quem mede os blocos (`grow`) ou troca um trecho (`shift`) precisa de cada um no lugar dele.
+        let spare = if grow || shift.is_some() { vec![] } else { (1..n).filter(|&b| blocks[b].is_empty()).collect() };
         let mut l = Loader {
             mem: Memory { schema, blocks, strings: vec![], lists: BTreeMap::new() },
             data,
@@ -784,7 +838,11 @@ impl Zone {
             assets: vec![],
             owner: 0,
             owners: 0,
+            sizes: vec![0],
+            uses: vec![],
             grow,
+            temp: TEMP,
+            spare,
             shift,
         };
         // A lista principal fica num canto do bloco temporário.
@@ -817,7 +875,16 @@ impl Zone {
         }
         let left = data.len() - l.at;
         ensure(left < 0x10000, tr("Sobraram dados na zona", "Unread data left in the zone"))?;
-        let by_addr = l.assets.iter().enumerate().map(|(i, a)| (a.addr, i)).collect();
+        let by_addr: HashMap<u32, usize> = l.assets.iter().enumerate().map(|(i, a)| (a.addr, i)).collect();
+        let by_owner: HashMap<usize, usize> = l.assets.iter().enumerate().map(|(i, a)| (a.owner, i)).collect();
+        l.assets.iter_mut().for_each(|a| a.size = l.sizes[a.owner]);
+        for (owner, addr) in l.uses {
+            if let (Some(&i), Some(&used)) = (by_owner.get(&owner), by_addr.get(&addr)) {
+                if i != used && !l.assets[i].uses.contains(&used) {
+                    l.assets[i].uses.push(used);
+                }
+            }
+        }
         let mut leftover: Vec<usize> = (1..n).map(|b| l.mem.blocks[b].len() - l.pos[b]).collect();
         leftover.push(left);
         Ok((Self { game, mem: l.mem, by_addr, assets: l.assets, leftover }, l.shift, l.pos))
@@ -898,6 +965,12 @@ impl Zone {
         let number = |v: &serde_json::Value| v.as_u64().and_then(|n| u32::try_from(n).ok());
         let data = match &load["data"] {
             serde_json::Value::Array(a) => a.iter().map(|n| n.as_i64().map(|n| n as u8)).collect::<Option<Vec<u8>>>()?,
+            // Pixels que são todos zero, ou que por acaso são letras, saem como um texto.
+            serde_json::Value::String(s) if s.is_ascii() => {
+                let mut all = s.clone().into_bytes();
+                all.resize(number(&load["resourceSize"])?.max(all.len() as u32) as usize, 0);
+                all
+            }
             d => from_base64(d["base64"].as_str()?),
         };
         let format = number(&load["format"])?;

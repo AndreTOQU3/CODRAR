@@ -19,13 +19,14 @@ static NAMES: LazyLock<Names> = LazyLock::new(|| {
             let short = s.trim_start_matches("raw\\");
             let short = short.split_once(".pc.snd").map_or(short, |x| x.0);
             let short = short.rsplit_once('.').filter(|x| x.1.len() <= 5).map_or(short, |x| x.0);
-            n.sounds.insert(sound_hash(s), short.replace('\\', "/"));
+            n.sounds.insert(code(s), short.replace('\\', "/"));
         }
     }
     n
 });
 
-fn sound_hash(s: &str) -> u32 {
+/// Hash que o BO2 usa para nomes de sons, de FastFiles e de chaves.
+pub fn code(s: &str) -> u32 {
     s.bytes()
         .fold(0x1505u32, |h, c| h.wrapping_mul(0x1003f).wrapping_add(c.to_ascii_lowercase().into()))
         .max(1)

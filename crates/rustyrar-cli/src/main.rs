@@ -1,5 +1,7 @@
 use clap::{Parser, Subcommand, ValueEnum};
+use rustyrar_core::cod::fastfile::Game;
 use rustyrar_core::{
+    project,
     ChangeOptions, change_package,
     ArchiveFormat, CancelToken, CompressionLevel, CreateOptions, ExtractOptions, ExtractTarget,
     ProgressTracker, create_archive, detect_by_extension, extract_archive, list_archive,
@@ -51,6 +53,23 @@ impl From<CliFormat> for ArchiveFormat {
 }
 
 #[derive(Copy, Clone, ValueEnum)]
+enum CliGame {
+    Waw,
+    Bo1,
+    Bo2,
+}
+
+impl From<CliGame> for Game {
+    fn from(value: CliGame) -> Self {
+        match value {
+            CliGame::Waw => Game::WorldAtWar,
+            CliGame::Bo1 => Game::BlackOps,
+            CliGame::Bo2 => Game::BlackOps2,
+        }
+    }
+}
+
+#[derive(Copy, Clone, ValueEnum)]
 enum CliLevel {
     Store,
     Fast,
@@ -92,6 +111,9 @@ enum Commands {
         /// Do not keep a copy of the original as .bak
         #[arg(long)]
         no_backup: bool,
+        /// Accept BO2 scripts over the 64 KB limit of the game
+        #[arg(long)]
+        modern: bool,
     },
     /// Delete items from an existing package
     Delete {
@@ -105,11 +127,17 @@ enum Commands {
         #[arg(long)]
         no_backup: bool,
     },
-    /// Create a new archive (.zip, .7z, .tar, .tar.gz, .tar.zst, .gz, .zst)
+    /// Build the packages of a mod project folder (codrar.json)
+    Build {
+        folder: PathBuf,
+    },
+    /// Create a new archive (.zip, .7z, .tar, .tar.gz, .tar.zst, .gz, .zst) or game package (.ff, .ipak)
     Create {
         output: PathBuf,
-        #[arg(required = true)]
         inputs: Vec<PathBuf>,
+        /// Game of a new .ff or .ipak
+        #[arg(short, long, value_enum)]
+        game: Option<CliGame>,
         #[arg(short, long, value_enum)]
         format: Option<CliFormat>,
         #[arg(short, long, value_enum, default_value_t = CliLevel::Normal)]
@@ -222,11 +250,25 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
         Commands::Create {
             output,
             inputs,
+            game,
             format,
             level,
             password,
             threads,
         } => {
+            let made = output.extension().is_some_and(|e| ["ff", "ipak", "iwd"].iter().any(|x| e.eq_ignore_ascii_case(x)));
+            if let Some(game) = game.map(Game::from).or(output.extension().filter(|e| e.eq_ignore_ascii_case("ipak")).map(|_| Game::BlackOps2)).filter(|_| made) {
+                let tracker = make_cli_tracker("create");
+                if inputs.is_empty() {
+                    project::create_blank(&output, game)?;
+                } else {
+                    let s = project::build_package(&output, game, None, ChangeOptions { inputs, ..Default::default() }, &tracker, cancel)?;
+                    eprintln!();
+                    s.notes.iter().for_each(|n| println!("- {n}"));
+                }
+                println!("Created {}", output.display());
+                return Ok(());
+            }
             let resolved_fmt = match format {
                 Some(f) => f.into(),
                 None => detect_by_extension(&output)?,
@@ -251,6 +293,16 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
                 summary.elapsed_ms,
                 summary.average_speed_mb_s
             );
+        }
+        Commands::Build { folder } => {
+            let tracker = make_cli_tracker("build");
+            let built = project::Project::load(&folder)?.build(&folder, &tracker, cancel)?;
+            eprintln!();
+            for (p, s) in &built.packages {
+                println!("Built {}: {} added, {} replaced", p.display(), s.added, s.replaced);
+            }
+            println!("{} other files copied, {} ms", built.copied, built.elapsed_ms);
+            built.notes.iter().for_each(|n| println!("- {n}"));
         }
         Commands::Extract {
             archive,
@@ -306,7 +358,8 @@ fn run(cli: Cli, cancel: &CancelToken) -> Result<(), Box<dyn std::error::Error>>
             }
             summary.notes.iter().for_each(|n| println!("- {n}"));
         }
-        Commands::Insert { archive, inputs, folder, password, no_backup } => {
+        Commands::Insert { archive, inputs, folder, password, no_backup, modern } => {
+            rustyrar_core::gsc::set_modern(modern);
             let tracker = make_cli_tracker("insert");
             let opts = ChangeOptions { archive, inputs, folder, password, backup: !no_backup, ..Default::default() };
             let summary = change_package(&opts, &tracker, cancel)?;

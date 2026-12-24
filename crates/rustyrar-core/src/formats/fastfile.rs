@@ -1,7 +1,16 @@
 //! FastFile (.ff) de WaW, BO1 e BO2. A lista e os tipos sem conversor saem do leitor próprio
 //! (`codrar_formats::zone`), em texto. Modelos, materiais, texturas e armas saem pelo Unlinker do
 //! OpenAssetTools, embutido no programa.
+mod cast;
+mod dress;
+pub use dress::Carried;
+mod health;
 mod insert;
+
+pub(in crate::formats) use cast::houses;
+pub use insert::stays;
+pub(crate) use insert::read_model;
+pub(in crate::formats) use insert::{zone_fits, zone_path};
 
 use codrar_formats::lang::tr;
 use codrar_formats::t;
@@ -13,7 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use rayon::prelude::*;
-use codrar_formats::{audio::SndAsset, fastfile as ff, ipak, zone::Zone};
+use codrar_formats::{audio::SndAsset, fastfile as ff, ipak, mesh::Model, zone::Zone};
 use walkdir::WalkDir;
 
 use crate::formats::cod_fmt::clean_name;
@@ -21,6 +30,7 @@ use crate::formats::zip_fmt;
 use crate::progress::{CancelToken, ProgressTracker};
 use crate::security::{sanitize_extract_path, sanitize_extract_paths};
 use crate::tools::{self, TempDir};
+use crate::scene::{Scene, picture};
 use crate::RustyRarError;
 
 const TOOLS: [(&str, &[u8]); 3] = [
@@ -44,8 +54,26 @@ fn own_kind(game: ff::Game, kind: &str) -> bool {
     }
 }
 
-/// Zonas acima disso não ficam na memória depois de usadas.
+/// Zonas acima disso só ficam na memória depois de usadas se sobrar bastante nela.
 const KEEP_ZONE: usize = 256 << 20;
+
+/// A memória livre do computador, em bytes.
+#[cfg(windows)]
+fn free_memory() -> usize {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalMemoryStatusEx(status: *mut [u64; 8]) -> i32;
+    }
+    // O tamanho da estrutura e a porcentagem em uso dividem o primeiro número. O terceiro é a memória livre.
+    let mut s = [0u64; 8];
+    s[0] = 64;
+    if unsafe { GlobalMemoryStatusEx(&mut s) } != 0 { s[2] as usize } else { 0 }
+}
+
+#[cfg(not(windows))]
+fn free_memory() -> usize {
+    0
+}
 
 pub struct Item {
     pub kind: String,
@@ -70,9 +98,10 @@ impl Item {
     }
 }
 
-/// Imagens que ficam fora do FF, nos IWD (WaW e BO1) ou IPAK (BO2) do jogo.
+/// Imagens que ficam fora do FF: nos IWD, nos IPAK do BO2 e soltas na pasta `images` de um mod.
 #[derive(Default)]
 struct Companions {
+    loose: HashMap<String, PathBuf>,
     iwd: HashMap<String, (PathBuf, String)>,
     ipak: HashMap<u32, Vec<(PathBuf, ipak::Entry)>>,
 }
@@ -91,6 +120,44 @@ pub struct FastFile {
     unsigned: Mutex<Option<PathBuf>>,
     /// Zona lida. Fica vazia se ela for grande demais, e então é lida de novo quando fizer falta.
     zone: Mutex<Option<Arc<Zone>>>,
+}
+
+fn items(zone: &Zone) -> Vec<Item> {
+    let item = |(i, a): (usize, &codrar_formats::zone::Asset)| {
+        let own = !a.reference && own_kind(zone.game, a.kind);
+        Item {
+            kind: a.kind.to_owned(),
+            name: a.name.clone(),
+            display: if own { own_path(a.kind, &a.name, zone.extension(i)) } else { display_path(a.kind, &a.name) },
+            size: None,
+            reference: a.reference,
+            own,
+            sound: None,
+        }
+    };
+    zone.assets.iter().enumerate().map(item).collect()
+}
+
+/// O caminho de um áudio embutido de um .ff do BO1.
+fn loose_sound(name: &str) -> String {
+    format!("sound/{}", clean_name(name.strip_prefix("sound/").unwrap_or(name)))
+}
+
+/// Os caminhos dos itens de um .ff e se cada um é só uma referência, sem deixar o pacote aberto.
+pub fn paths(path: &Path, cancel: &CancelToken) -> Result<Vec<(String, bool)>, RustyRarError> {
+    let game = ff::detect(path)?;
+    let going = |_: u64, _: u64| !cancel.is_cancelled();
+    let data = ff::inflate(path, &going)?;
+    let Ok(zone) = Zone::parse(game, &data, &going) else {
+        cancel.check()?;
+        drop(data);
+        return Ok(FastFile::open(path)?.items.into_iter().map(|i| (i.display, i.reference)).collect());
+    };
+    let mut out: Vec<(String, bool)> = items(&zone).into_iter().map(|i| (i.display, i.reference)).collect();
+    if game == ff::Game::BlackOps {
+        out.extend(ff::sounds(&data).into_iter().map(|s| (loose_sound(&s.name), false)));
+    }
+    Ok(out)
 }
 
 /// De onde sai cada arquivo de uma extração.
@@ -125,18 +192,7 @@ impl FastFile {
         let data = ff::inflate(&this.path, &|_, _| true);
         match data.as_ref().map_err(|e| e.to_string()).and_then(|d| Zone::parse(game, d, &|_, _| true).map_err(|e| e.to_string())) {
             Ok(zone) => {
-                for (i, a) in zone.assets.iter().enumerate() {
-                    let own = !a.reference && own_kind(game, a.kind);
-                    this.items.push(Item {
-                        kind: a.kind.to_owned(),
-                        name: a.name.clone(),
-                        display: if own { own_path(a.kind, &a.name, zone.extension(i)) } else { display_path(a.kind, &a.name) },
-                        size: None,
-                        reference: a.reference,
-                        own,
-                        sound: None,
-                    });
-                }
+                this.items = items(&zone);
                 this.keep(Arc::new(zone));
             }
             // Um FF de um mod pode ter algo que só o outro leitor aceita.
@@ -145,10 +201,9 @@ impl FastFile {
         if let (ff::Game::BlackOps, Ok(zone)) = (game, &data) {
             for s in ff::sounds(zone) {
                 let data = zone[s.offset..s.offset + s.info.size as usize].to_vec();
-                let stem = s.name.strip_prefix("sound/").unwrap_or(&s.name);
                 this.items.push(Item {
                     kind: "som".into(),
-                    display: format!("sound/{}", clean_name(stem)),
+                    display: loose_sound(&s.name),
                     name: s.name,
                     size: Some(data.len() as u64),
                     reference: false,
@@ -185,7 +240,7 @@ impl FastFile {
     }
 
     fn keep(&self, zone: Arc<Zone>) {
-        *self.zone.lock().unwrap_or_else(|e| e.into_inner()) = (zone.size() <= KEEP_ZONE).then_some(zone);
+        *self.zone.lock().unwrap_or_else(|e| e.into_inner()) = (zone.size() <= KEEP_ZONE || zone.size() < free_memory() / 3).then_some(zone);
     }
 
     /// A zona, da memória ou lida de novo. Os itens dela têm os mesmos índices de `items`.
@@ -377,6 +432,48 @@ impl FastFile {
         Ok(self.own_file(&*self.zone()?, i)?.1)
     }
 
+    /// Lê vários itens, com uma só passagem do Unlinker. Os que não têm conteúdo ficam de fora.
+    pub fn read_many(&self, picked: &[usize], tracker: &ProgressTracker, cancel: &CancelToken) -> Result<Vec<(usize, Vec<u8>)>, RustyRarError> {
+        let there = |i: &&usize| !self.items[**i].reference && self.items[**i].sound.is_none();
+        let kinds: HashSet<&str> = picked.iter().filter(there).map(|&i| &self.items[i]).filter(|i| !i.own).map(|i| i.kind.as_str()).collect();
+        self.dump(&kinds.iter().copied().collect::<Vec<_>>(), Some(tracker), cancel)?;
+        let texts = if kinds.contains("localize") { self.all_localized()? } else { HashMap::new() };
+        let one = |&i: &usize| -> Option<(usize, Vec<u8>)> {
+            let item = &self.items[i];
+            if item.kind == "localize" {
+                return texts.get(&item.name).map(|t| (i, t.clone().into_bytes()));
+            }
+            self.read(i, cancel).ok().map(|d| (i, d))
+        };
+        let out = picked.par_iter().filter(there).filter_map(one).collect();
+        cancel.check()?;
+        Ok(out)
+    }
+
+    /// Todos os textos de tradução, pelo código completo de cada um.
+    fn all_localized(&self) -> Result<HashMap<String, String>, RustyRarError> {
+        let codes: HashSet<&str> = self.items.iter().filter(|i| i.kind == "localize").map(|i| i.name.as_str()).collect();
+        let mut out: HashMap<String, String> = HashMap::new();
+        for f in WalkDir::new(self.out()).into_iter().flatten().filter(|f| f.path().extension().is_some_and(|e| e == "str")) {
+            let prefix = f.path().file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_uppercase();
+            let mut at = None;
+            for line in game_text(&fs::read(f.path())?).lines() {
+                if let Some(r) = line.strip_prefix("REFERENCE") {
+                    let whole = format!("{prefix}_{}", r.trim());
+                    at = Some(if codes.contains(whole.as_str()) { whole } else { r.trim().to_owned() });
+                }
+                if let Some(t) = at.as_ref().filter(|_| line != "ENDMARKER").map(|a| out.entry(a.clone()).or_default()) {
+                    if !t.is_empty() {
+                        t.push('\n');
+                    }
+                    t.push_str(line);
+                }
+            }
+        }
+        out.values_mut().for_each(|t| t.truncate(t.trim_end().len()));
+        Ok(out)
+    }
+
     /// Texto de uma entrada dentro dos .str gerados.
     fn localized(&self, name: &str) -> Result<Vec<u8>, RustyRarError> {
         for f in WalkDir::new(self.out()).into_iter().flatten() {
@@ -410,6 +507,14 @@ impl FastFile {
 
     fn external_image(&self, name: &str) -> Result<Option<Vec<u8>>, RustyRarError> {
         let c = self.companions.get_or_init(|| self.scan_companions());
+        // O que o mod traz vale no lugar do que é do jogo.
+        let key = format!("images/{}.iwi", name.to_lowercase());
+        if let Some(p) = c.loose.get(&key) {
+            return Ok(Some(fs::read(p)?));
+        }
+        if let Some((p, entry)) = c.iwd.get(&key) {
+            return Ok(Some(zip_fmt::read_zip(p, entry, None, usize::MAX - 1)?.0));
+        }
         if self.game == ff::Game::BlackOps2 {
             let Some(hits) = c.ipak.get(&ipak::name_hash(name)) else { return Ok(None) };
             let stem = |p: &Path| p.file_stem().map(|s| s.to_ascii_lowercase());
@@ -418,10 +523,18 @@ impl FastFile {
             let hit = if same { hits.first() } else { hits.iter().find(|h| stem(&h.0) == stem(&self.path)) };
             return hit.map(|(p, e)| Ok(ipak::read(p, e)?)).transpose();
         }
-        c.iwd
-            .get(&format!("images/{}.iwi", name.to_lowercase()))
-            .map(|(p, entry)| Ok(zip_fmt::read_zip(p, entry, None, usize::MAX - 1)?.0))
-            .transpose()
+        Ok(None)
+    }
+
+    pub fn scene(&self, i: usize) -> Result<Scene, RustyRarError> {
+        self.unavailable(&self.items[i])?;
+        let zone = self.zone()?;
+        let model = match self.items[i].kind.as_str() {
+            "xmodel" => Model::from_zone(&zone, i)?,
+            "material" => Model::sample(&zone, i)?,
+            _ => return crate::scene::not_a_model(),
+        };
+        Ok(self.dressed(&zone, model))
     }
 
     fn scan_companions(&self) -> Companions {
@@ -430,11 +543,28 @@ impl FastFile {
         let place = crate::pending::original(&self.path);
         let here = place.parent().unwrap_or(Path::new("."));
         dirs.push(here.to_path_buf());
+        // Um mod do Plutonium também usa as imagens soltas que valem para todos os mods: `t6/images`, ao lado de `t6/mods`.
+        let shared = here.ancestors().find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("mods") || n.eq_ignore_ascii_case("usermaps"))).and_then(Path::parent);
         // <jogo>/zone/<idioma>/arquivo.ff
-        if let Some(root) = here.ancestors().find(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("zone"))).and_then(Path::parent) {
+        // As imagens de um mapa do Plutonium ficam na pasta dele, e um mod pode trazer só o .ff do mapa.
+        if let (Some(all), Some(stem)) = (shared, place.file_stem()) {
+            dirs.push(all.join("usermaps").join(stem));
+        }
+        if let Some(root) = crate::games::of(&place).or_else(|| crate::games::root(self.game)) {
             dirs.extend([root.join("zone").join("all"), root.join("main")]);
         }
         let mut c = Companions::default();
+        for dir in shared.into_iter().chain([here]).map(|d| d.join("images")) {
+            for f in fs::read_dir(dir).into_iter().flatten().flatten() {
+                let name = f.file_name().to_string_lossy().to_lowercase();
+                if name.ends_with(".iwi") {
+                    c.loose.insert(format!("images/{name}"), f.path());
+                }
+            }
+        }
+        // O que uma mudança ainda não aplicada traz vale mais do que tudo o que já está no lugar.
+        let fresh = crate::pending::companions(&self.path);
+        dirs.push(fresh.clone());
         let mut seen = HashSet::new();
         for dir in dirs {
             if !seen.insert(dir.to_string_lossy().to_lowercase()) {
@@ -448,14 +578,41 @@ impl FastFile {
                     for e in ipak::list(&p).unwrap_or_default() {
                         c.ipak.entry(e.name_hash).or_default().push((p.clone(), e));
                     }
-                } else if self.game != ff::Game::BlackOps2 && ext == "iwd" {
+                } else if ext == "iwd" {
                     for name in zip_fmt::names(&p).unwrap_or_default() {
                         let key = name.to_lowercase();
                         if key.ends_with(".iwi") {
-                            c.iwd.insert(key, (p.clone(), name));
+                            // No jogo, o último em ordem alfabética vale; o do mod vale mais do que os do jogo.
+                            if dir == here || dir == fresh || c.iwd.get(&key).is_none_or(|k| k.0.parent() != Some(here)) {
+                                c.iwd.insert(key, (p.clone(), name));
+                            }
                         }
                     }
                 }
+            }
+        }
+        // Por último, o que há na pasta que a pessoa carregou.
+        let Some(folder) = crate::library::loaded() else { return c };
+        for (k, p) in folder.packages.iter().enumerate() {
+            if p.is_loose() {
+                for (name, _) in p.items().filter(|i| i.0.to_lowercase().ends_with(".iwi")) {
+                    let file = name.rsplit('/').next().unwrap_or(name).to_lowercase();
+                    c.loose.entry(format!("images/{file}")).or_insert_with(|| folder.root.join(name));
+                }
+                continue;
+            }
+            let path = folder.place(k);
+            if path.parent().is_some_and(|d| seen.contains(&d.to_string_lossy().to_lowercase())) {
+                continue;
+            }
+            match p.path.extension().map(|e| e.to_ascii_lowercase()).unwrap_or_default().to_str() {
+                Some("ipak") if self.game == ff::Game::BlackOps2 => ipak::list(&path).unwrap_or_default().into_iter().for_each(|e| c.ipak.entry(e.name_hash).or_default().push((path.clone(), e))),
+                Some("iwd" | "zip" | "pk3") => {
+                    for (name, _) in p.items().filter(|i| i.0.to_lowercase().ends_with(".iwi")) {
+                        c.iwd.entry(name.to_lowercase()).or_insert_with(|| (path.clone(), name.to_owned()));
+                    }
+                }
+                _ => {}
             }
         }
         c

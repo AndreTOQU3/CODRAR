@@ -70,6 +70,18 @@ pub fn read(path: &Path, e: &Entry) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+/// Muda, no próprio arquivo, quais sons repetem.
+pub fn set_looping(path: &Path, loops: &HashMap<u32, bool>) -> Result<()> {
+    let entries = list(path)?;
+    let mut f = File::options().read(true).write(true).open(path)?;
+    let table = u64le(&read_at(&mut f, 40, 8)?, 0)?;
+    for (i, on) in entries.iter().enumerate().filter_map(|(i, e)| Some((i, loops.get(&e.id)?))) {
+        f.seek(SeekFrom::Start(table + i as u64 * 20 + 18))?;
+        f.write_all(&[u8::from(*on)])?;
+    }
+    Ok(f.sync_all()?)
+}
+
 /// Grava em `out` uma cópia do banco com outros sons no lugar dos que têm os índices dados. Cada som
 /// novo entra com a taxa, os canais e o formato do antigo, que é o que o jogo espera ali.
 pub fn replace(path: &Path, out: &Path, items: HashMap<usize, audio::Pcm>, progress: zone::Progress) -> Result<()> {

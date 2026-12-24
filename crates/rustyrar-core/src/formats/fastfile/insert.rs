@@ -1,6 +1,16 @@
 //! Insere arquivos num FastFile. O Linker do OpenAssetTools remonta a zona com os itens originais, que
 //! ele copia do próprio FF, e com os arquivos novos. O leitor do CODRAR confere o resultado: tudo o que
 //! não foi mudado precisa continuar igual.
+mod aliases;
+mod graft;
+mod convert;
+mod hits;
+mod shape;
+
+pub(super) use graft::read_list;
+pub use graft::stays;
+pub(crate) use shape::read_model;
+
 use super::*;
 use crate::formats::InputItem;
 use crate::change::{Found, NewItem, Job, Lookup, Report, extension, is_picture, is_sound, renamed, to_iwi, to_pcm};
@@ -33,6 +43,46 @@ const ROOTS: [&str; 12] = ["maps", "clientscripts", "codescripts", "common_scrip
 /// Partes que acompanham modelos e armas e não são itens do pacote.
 const PARTS: [&str; 2] = ["model_export", "accuracy"];
 const MESHES: [&str; 5] = ["glb", "gltf", "obj", "xmodel_export", "xmodel_bin"];
+
+/// O lugar de um arquivo num .ff, a partir de uma pasta arrumada como a que o CODRAR extrai: a primeira pasta vira o tipo.
+pub(in crate::formats) fn zone_path(game: ff::Game, rel: &str) -> String {
+    let (first, rest) = rel.split_once('/').unwrap_or(("", rel));
+    let ext = extension(rel);
+    if ext == "str" {
+        return format!("localize/{}", rel.rsplit('/').next().unwrap_or(rel));
+    }
+    if let Some((_, kind)) = FOLDERS.iter().find(|f| f.0.eq_ignore_ascii_case(first) && accepts(game, f.1)) {
+        return format!("{kind}/{rest}");
+    }
+    let kind = kind_of(game, &ext);
+    if MESHES.contains(&ext.as_str()) || kind.is_empty() || !first.is_empty() && accepts(game, first) { rel.to_owned() } else { format!("{kind}/{rel}") }
+}
+
+/// Se dá para saber que item um arquivo de um projeto vira. Os menus ficam para `piece`, que diz por que não entram em todos os jogos.
+pub(in crate::formats) fn zone_fits(game: ff::Game, rel: &str) -> bool {
+    let ext = extension(rel);
+    let mut folders = rel.split('/').rev().skip(1);
+    matches!(ext.as_str(), "str" | "menu")
+        || is_picture(&ext)
+        || MESHES.contains(&ext.as_str())
+        || accepts(game, kind_of(game, &ext))
+        || accepts(game, rel.split_once('/').map_or("", |x| x.0))
+        || folders.any(|p| PARTS.iter().any(|x| p.eq_ignore_ascii_case(x)) || FOLDERS.iter().any(|f| p.eq_ignore_ascii_case(f.0) && accepts(game, f.1)))
+}
+
+/// O tipo de um item novo, quando só a extensão diz qual é. Vazio se nem ela.
+fn kind_of(game: ff::Game, ext: &str) -> &'static str {
+    match ext {
+        "gsc" | "csc" if game == ff::Game::BlackOps2 => "script",
+        "gsc" | "csc" | "cfg" | "vision" | "atr" | "txt" | "arena" | "shock" | "rmb" | "lua" | "graph" => "rawfile",
+        "csv" => "stringtable",
+        "menu" => "menulist",
+        "ents" => "mapents",
+        "qdb" => "qdb",
+        "slug" => "slug",
+        _ => "",
+    }
+}
 
 fn accepts(game: ff::Game, kind: &str) -> bool {
     matches!(kind, "image" | "material" | "xmodel" | "xanim" | "physpreset" | "font" | "localize" | "weapon" | "rawfile" | "stringtable")
@@ -92,6 +142,19 @@ struct Piece {
     kind: String,
     name: String,
     old: Option<usize>,
+}
+
+/// Outro FF de onde saem os itens novos.
+struct Donor<'a> {
+    ff: &'a Path,
+    /// Outros FF que só emprestam o que faltar.
+    more: &'a [PathBuf],
+    /// O que ele tem vale no lugar do que este FF já tinha.
+    first: bool,
+    /// Linhas a mais na lista da zona.
+    lines: &'a [String],
+    /// Os itens novos estão no disco, e este FF só tem o que eles usam.
+    aside: bool,
 }
 
 /// Um som novo e o item cujo lugar ele toma.
@@ -295,17 +358,18 @@ impl FastFile {
         }
         if is_sound(&ext) {
             if self.game == ff::Game::BlackOps2 {
-                return refuse(t!("{file}: os sons do Black Ops II ficam nos bancos .sabs e .sabl. Abra o banco certo e insira o som nele.", "{file}: Black Ops II sounds are in the .sabs and .sabl banks. Open the right bank and insert the sound there."));
+                return refuse(t!("{file}: para criar um som novo neste .ff, use Ferramentas > Adicionar sons novos. Para trocar um som que já existe, abra o banco .sabs ou .sabl dele e insira o áudio lá.", "{file}: to create a new sound in this .ff, use Tools > Add new sounds. To replace a sound that already exists, open its .sabs or .sabl bank and insert the audio there."));
             }
             return match lookup.find(job, item, true, &key)?.filter(|&i| self.items[i].is_voice()) {
                 Some(i) => made(&self.items[i].kind, &self.items[i].name, Some(i)),
                 None => refuse(t!(
-                    "Este .ff não tem dentro dele um som chamado {file}. Num .ff só dá para trocar sons que já existem: dê ao arquivo o nome do som que ele substitui. Sons novos entram na pasta sound de um .iwd.",
-                    "This .ff has no sound named {file} inside it. In a .ff you can only replace sounds that already exist: give the file the name of the sound it replaces. New sounds go in the sound folder of an .iwd."
+                    "Este .ff não tem dentro dele um som chamado {file}. Para trocar um som, dê ao arquivo o nome dele. Para criar um som novo, use Ferramentas > Adicionar sons novos.",
+                    "This .ff has no sound named {file} inside it. To replace a sound, give the file its name. To create a new sound, use Tools > Add new sounds."
                 )),
             };
         }
-        if let Some(i) = lookup.find(job, item, root || file.contains('/'), &key)? {
+        // Num caminho exato, um item de mesmo nome em outra pasta não é o mesmo item.
+        if let Some(i) = lookup.find(job, item, root || file.contains('/') && !job.exact, &key)? {
             let old = &self.items[i];
             if !accepts(self.game, &old.kind) {
                 return refuse(t!(
@@ -344,15 +408,7 @@ impl FastFile {
                 return made(kind, &without(rest, kind), None);
             }
         }
-        let kind = match ext.as_str() {
-            "gsc" | "csc" if self.game == ff::Game::BlackOps2 => "script",
-            "gsc" | "csc" | "cfg" | "vision" | "atr" | "txt" | "arena" | "shock" | "rmb" | "lua" | "graph" => "rawfile",
-            "csv" => "stringtable",
-            "ents" => "mapents",
-            "qdb" => "qdb",
-            "slug" => "slug",
-            _ => "",
-        };
+        let kind = kind_of(self.game, &ext);
         if !accepts(self.game, kind) {
             return refuse(t!(
                 "Não dá para saber que tipo de item é {file}. Abra no programa a pasta do tipo certo (por exemplo, material ou weapon) e insira o arquivo lá.",
@@ -464,6 +520,10 @@ impl FastFile {
                     }
                     scripts.push((name, data));
                 }
+                "script" => {
+                    crate::gsc::fits(name, &data)?;
+                    target.write(&raw_path(kind, name, false), &data)?;
+                }
                 "xmodel" => {
                     target.write(&raw_path(kind, name, true), &data)?;
                     for mesh in meshes(&data) {
@@ -515,7 +575,7 @@ impl FastFile {
         // Os sons não passam pelo Linker: sozinhos, eles são trocados direto no FF original.
         let (mut built, mut new) = (self.path.clone(), None);
         while !pieces.is_empty() || !leaving.is_empty() {
-            built = self.link(job, &zone, &stem, &pieces, &leaving, &cited, work.path())?;
+            built = self.link(job, &zone, &stem, &pieces, &leaving, &cited, work.path(), None)?;
             job.tracker.set_current_file(tr("Conferindo o pacote novo", "Checking the new package"));
             ff::fix_rebuilt(&self.path, &built)?;
             job.tracker.stage(0.6, 0.75);
@@ -560,17 +620,65 @@ impl FastFile {
 
         job.tracker.set_current_file(tr("Gravando o pacote novo", "Writing the new package"));
         fs::copy(&built, job.out)?;
-        if self.game == ff::Game::BlackOps2 {
-            report.note(tr(
-                "O .ff novo não tem a assinatura digital do jogo, que só a produtora pode fazer. O Plutonium aceita, mas o Black Ops II original recusa.",
-                "The new .ff does not have the game's digital signature, which only the publisher can create. Plutonium accepts it, but the original Black Ops II refuses it.",
-            ));
-            report.note(tr(
-                "Não mude o nome deste .ff: sem a assinatura, ele só abre com o nome que tem agora.",
-                "Do not rename this .ff: without the signature, it only opens under its current name.",
-            ));
+        if ff::zone_name(&self.path).is_some() {
+            report.unsigned();
         }
         Ok(report)
+    }
+
+    /// Muda o nome de itens direto na zona, sem o Linker. `shown` são os caminhos da lista, na ordem de `items`.
+    pub(in crate::formats) fn rename(&self, job: &Job, shown: &[&str], pairs: &[(String, String)]) -> Result<Report, RustyRarError> {
+        let mut report = Report::default();
+        let items: Vec<(&str, &str, &str, bool)> = self.items.iter().zip(shown).map(|(i, s)| (i.kind.as_str(), i.name.as_str(), *s, i.reference)).collect();
+        if let Some(i) = self.items.iter().zip(shown).find(|(i, s)| i.sound.is_some() && pairs.iter().any(|p| p.0 == **s)) {
+            return other(t!("{} fica dentro do banco de sons deste .ff, que procura o som por este nome.", "{} is stored inside the sound bank of this .ff, which looks for the sound by this name.", i.0.display));
+        }
+        let names = crate::rename::zone_names(&items, pairs)?;
+        let taken = |n: &codrar_formats::zone::NewName| self.items.iter().enumerate().any(|(i, x)| i != n.index && x.kind == self.items[n.index].kind && x.name.eq_ignore_ascii_case(&n.name) && !names.iter().any(|m| m.index == i));
+        if let Some(n) = names.iter().find(|n| taken(n)) {
+            return other(t!("Já existe um item com este nome: {}.", "There is already an item with this name: {}.", n.name));
+        }
+        job.tracker.stage(0.0, 0.3);
+        let step = |done, total| {
+            job.tracker.fraction(done, total);
+            !job.cancel.is_cancelled()
+        };
+        let data = ff::inflate(&self.path, &step)?;
+        job.tracker.set_current_file(tr("Mudando os nomes", "Changing the names"));
+        let data = Zone::rename(self.game, &data, &names)?;
+        job.cancel.check()?;
+        self.save(job, data, &mut report)?;
+        if names.iter().any(|n| self.items[n.index].kind == "image") {
+            report.note(tr(
+                "Os pixels da imagem ficam em outro pacote, com o nome dela. Mude o nome também no .ipak ou no .iwd, ou o jogo não acha a imagem.",
+                "The pixels of the image are in another package, under its name. Rename it in the .ipak or .iwd as well, or the game will not find the image.",
+            ));
+        }
+        report.note(tr(
+            "Os itens deste .ff que usam o que mudou de nome já acompanham. Scripts, outros .ff e o resto do jogo continuam procurando pelo nome antigo.",
+            "The items in this .ff that use what was renamed already follow. Scripts, other .ff files and the rest of the game keep looking for the old name.",
+        ));
+        Ok(report)
+    }
+
+    /// Grava em `job.out` uma zona mudada aqui, depois de confirmar que ela abre com o mesmo conteúdo.
+    fn save(&self, job: &Job, mut data: Vec<u8>, report: &mut Report) -> Result<(), RustyRarError> {
+        job.tracker.set_current_file(tr("Gravando o pacote novo", "Writing the new package"));
+        job.tracker.stage(0.4, 1.0);
+        let stem = file_stem(job.path);
+        if self.game == ff::Game::BlackOps2 {
+            data = crate::rename::own_name(data, &self.path, &stem)?;
+        }
+        let total = data.len() as u64;
+        ff::write(self.game, &stem, &data, job.out, &|done| {
+            job.tracker.fraction(done, total);
+            !job.cancel.is_cancelled()
+        })
+        .map_err(|e| if job.cancel.is_cancelled() { RustyRarError::Cancelled } else { e.into() })?;
+        if ff::zone_name(&self.path).is_some() {
+            report.unsigned();
+        }
+        Ok(())
     }
 
     /// Imagem no formato do jogo. O FF só guarda o nome e o tamanho dela, então pode não haver o que mudar.
@@ -627,8 +735,9 @@ impl FastFile {
         Ok(())
     }
 
-    /// Roda o Linker e devolve o FF novo, ainda na pasta temporária.
-    fn link(&self, job: &Job, zone: &Zone, stem: &str, pieces: &[Piece], leaving: &HashSet<usize>, cited: &HashSet<usize>, work: &Path) -> Result<PathBuf, RustyRarError> {
+    /// Roda o Linker e devolve o FF novo, ainda na pasta temporária. Com `donor`, os itens novos saem desse outro FF.
+    #[allow(clippy::too_many_arguments)]
+    fn link(&self, job: &Job, zone: &Zone, stem: &str, pieces: &[Piece], leaving: &HashSet<usize>, cited: &HashSet<usize>, work: &Path, donor: Option<Donor>) -> Result<PathBuf, RustyRarError> {
         let refuse = |m: String| Err(RustyRarError::Other(m));
         let mut lines = vec![format!(">game,{}", match self.game {
             ff::Game::WorldAtWar => "T4",
@@ -659,15 +768,37 @@ impl FastFile {
             }
             if a.reference && !renewed.contains(&i) { lines.push(format!("{},,{}", a.kind, quote(&a.name))) } else { lines.push(line(a.kind, &a.name)) }
         }
+        lines.extend(donor.iter().filter(|d| d.aside).flat_map(|d| d.lines).cloned());
         lines.extend(pieces.iter().filter(|p| p.old.is_none() && !early(p)).map(|p| line(&p.kind, &p.name)));
+        lines.extend(donor.iter().filter(|d| !d.aside).flat_map(|d| d.lines).cloned());
         // Os nomes voltam para os bytes originais da zona, que não são UTF-8.
         let text: Vec<u8> = (lines.join("\n") + "\n").chars().map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?')).collect();
         fs::create_dir_all(work.join("zone_source"))?;
         fs::write(work.join("zone_source").join(format!("{stem}.zone")), text)?;
 
+        if pieces.iter().any(|p| p.kind == "xmodel") && donor.as_ref().is_none_or(|d| d.aside) {
+            let old: Vec<usize> = pieces.iter().filter(|p| p.kind == "xmodel").filter_map(|p| p.old).filter(|&i| !zone.assets[i].reference).collect();
+            let table = hits::table(zone, &old);
+            fs::create_dir_all(work.join("raw"))?;
+            for file in ["partclassification.csv", "partclassification_mp.csv"] {
+                fs::write(work.join("raw").join(file), &table)?;
+            }
+        }
+
         tools::unpack(self.tmp.path(), &LINKER)?;
         let mut cmd = Command::new(self.tmp.path().join("Linker.exe"));
-        cmd.args(["--no-color", "-v", "-b", ".", "--output-folder", "out", "--asset-search-path", "raw", "--source-search-path", "zone_source", "--menu-permissive", "--menu-no-optimization", "-l"]).arg(&named).arg(stem);
+        // Um banco de sons só é gravado numa pasta que já existe, com o caminho inteiro.
+        let out = work.join("out");
+        fs::create_dir_all(&out)?;
+        cmd.args(["--no-color", "-v", "-b", ".", "--asset-search-path", "raw", "--source-search-path", "zone_source", "--menu-permissive", "--menu-no-optimization", "--output-folder"]).arg(&out);
+        // O Linker fica com o primeiro que tiver o item.
+        let mut order: Vec<&Path> = donor.iter().map(|d| d.ff).collect();
+        order.insert(usize::from(donor.as_ref().is_some_and(|d| d.first)), &named);
+        order.extend(donor.iter().flat_map(|d| d.more).map(PathBuf::as_path));
+        order.iter().for_each(|ff| {
+            cmd.arg("-l").arg(ff);
+        });
+        cmd.arg(stem);
         job.tracker.set_current_file(tr("Montando o FastFile", "Building the FastFile"));
         job.tracker.stage(0.05, 0.6);
         let (loaded, total) = (AtomicU64::new(0), lines.len() as u64 * 5 / 4);
@@ -680,10 +811,10 @@ impl FastFile {
             RustyRarError::Io(e) => RustyRarError::Other(t!("O Linker não iniciou: {e}", "The Linker did not start: {e}")),
             e => e,
         })?;
-        let built = work.join("out").join(format!("{stem}.ff"));
+        let built = out.join(format!("{stem}.ff"));
         if !status.success() || !built.is_file() {
             if self.unsign(&log)? {
-                return self.link(job, zone, stem, pieces, leaving, cited, work);
+                return self.link(job, zone, stem, pieces, leaving, cited, work, donor);
             }
             let mut why: Vec<&str> = log.lines().filter(|l| l.to_lowercase().contains("error")).filter(|l| !l.starts_with("Loaded ") && !l.starts_with("Successfully ")).take(3).collect();
             if why.is_empty() {
@@ -691,8 +822,9 @@ impl FastFile {
             }
             return refuse(t!("O FastFile não pôde ser montado com estes arquivos. O original não foi mudado.\n{}", "The FastFile could not be built with these files. The original was not changed.\n{}", why.join("\n")));
         }
+        let source = donor.filter(|d| !d.aside).map_or("disk".to_owned(), |d| file_stem(d.ff));
         for p in pieces {
-            if !log.lines().any(|l| l.starts_with(&format!("Loaded {} \"{}\" (src: disk)", p.kind, p.name))) {
+            if !log.lines().any(|l| l.starts_with(&format!("Loaded {} \"{}\" (src: {source})", p.kind, p.name))) {
                 return refuse(t!("O Linker não usou o arquivo de {}. O original não foi mudado.", "The Linker did not use the file for {}. The original was not changed.", p.name));
             }
         }
@@ -854,7 +986,7 @@ fn users(zone: &Zone, leaving: &HashSet<usize>) -> HashSet<usize> {
 }
 
 fn file_stem(path: &Path) -> String {
-    path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_owned()
+    ff::stem(path)
 }
 
 /// O jogo guarda os textos com um byte por letra (Windows-1252). As letras que `translation` leu byte a byte voltam ao que eram.

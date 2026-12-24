@@ -6,21 +6,26 @@ use crate::sound::{Coded, Shape};
 use crate::{audio::SndAsset, *};
 use std::{fs::File, io::Read, path::Path};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub enum Game {
+    #[serde(rename = "waw")]
     WorldAtWar,
+    #[serde(rename = "bo1")]
     BlackOps,
+    #[serde(rename = "bo2")]
     BlackOps2,
 }
+
+/// A versão dos FastFiles de cada jogo, na ordem de `Game`.
+const VERSIONS: [u32; 3] = [0x183, 0x1d9, 0x93];
 
 pub fn detect(path: &Path) -> Result<Game> {
     let h = read_at(&mut File::open(path)?, 0, 12)?;
     ensure(&h[..4] == b"IWff" || &h[..4] == b"TAff", tr("Não é um FastFile de PC", "Not a PC FastFile"))?;
-    match u32le(&h, 8)? {
-        0x183 => Ok(Game::WorldAtWar),
-        0x1d9 => Ok(Game::BlackOps),
-        0x93 => Ok(Game::BlackOps2),
-        v => bad(t!("Versão de FastFile 0x{v:X} não suportada", "FastFile version 0x{v:X} is not supported")),
+    let v = u32le(&h, 8)?;
+    match VERSIONS.iter().position(|&x| x == v) {
+        Some(i) => Ok([Game::WorldAtWar, Game::BlackOps, Game::BlackOps2][i]),
+        None => bad(t!("Versão de FastFile 0x{v:X} não suportada", "FastFile version 0x{v:X} is not supported")),
     }
 }
 
@@ -118,7 +123,7 @@ pub fn replace_sounds(path: &Path, out: &Path, find: &dyn Fn(&[Place], &[u8]) ->
 }
 
 /// Grava um FF de WaW ou BO1 a partir dos 12 primeiros bytes e da zona.
-fn deflate(head: &[u8], zone: &[u8], out: &Path, progress: &dyn Fn(u64) -> bool) -> Result<()> {
+fn deflate(head: &[u8], zone: &[u8], out: &Path, progress: &(dyn Fn(u64) -> bool + Sync)) -> Result<()> {
     use std::io::Write;
     let mut file = std::io::BufWriter::new(File::create(out)?);
     file.write_all(head)?;
@@ -145,7 +150,7 @@ pub fn inflate(path: &Path, progress: crate::zone::Progress) -> Result<Vec<u8>> 
     loop {
         let n = (&mut z).take(4 << 20).read_to_end(&mut out)?;
         ensure(progress(z.total_in(), total), tr("Operação cancelada", "Operation cancelled"))?;
-        ensure(out.len() as u64 <= 2 * MAX_ENTRY, tr("Zona grande demais", "Zone is too large"))?;
+        ensure(out.len() as u64 <= 4 * MAX_ENTRY, tr("Zona grande demais", "Zone is too large"))?;
         if n == 0 {
             return Ok(out);
         }
@@ -218,10 +223,15 @@ fn blocks(file: &[u8], mut at: usize) -> Result<Vec<&[u8]>> {
 pub fn unsigned(original: &Path, copy: &Path) -> Result<()> {
     let file = std::fs::read(original)?;
     ensure(slice(&file, 0, 8)? == b"TAff0100", tr("Compressão de BO2 não suportada", "Unsupported BO2 compression"))?;
-    let mut out = Vec::with_capacity(file.len());
+    Ok(std::fs::write(copy, joined(&blocks(&file, SIGNED)?))?)
+}
+
+/// Um FF do BO2 sem assinatura, a partir dos blocos já cifrados.
+fn joined(blocks: &[&[u8]]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(blocks.iter().map(|b| b.len() + 4).sum::<usize>() + 256);
     out.extend_from_slice(b"TAffu100");
-    out.extend_from_slice(slice(&file, 8, 4)?);
-    for b in blocks(&file, SIGNED)? {
+    out.extend_from_slice(&VERSIONS[2].to_le_bytes());
+    for b in blocks {
         let left = BUFFER - out.len() % BUFFER;
         if left < 4 {
             out.resize(out.len() + left, 0);
@@ -229,13 +239,114 @@ pub fn unsigned(original: &Path, copy: &Path) -> Result<()> {
         out.extend_from_slice(&(b.len() as u32).to_le_bytes());
         out.extend_from_slice(b);
     }
-    out.extend_from_slice(&[0; 8]);
-    Ok(std::fs::write(copy, out)?)
+    // Como nos arquivos do jogo, o fim tem pelo menos 64 zeros.
+    out.resize((out.len() + 64).next_multiple_of(64), 0);
+    out
+}
+
+/// Grava um FF a partir da zona descompactada. `name` é o nome do arquivo sem a extensão: no BO2, ele faz parte da
+/// cifra, e o arquivo só abre com esse nome.
+pub fn write(game: Game, name: &str, zone: &[u8], out: &Path, progress: &(dyn Fn(u64) -> bool + Sync)) -> Result<()> {
+    if game != Game::BlackOps2 {
+        let mut head = b"IWffu100".to_vec();
+        head.extend(VERSIONS[game as usize].to_le_bytes());
+        return deflate(&head, zone, out, progress);
+    }
+    ensure(!name.is_empty(), tr("FastFile sem nome", "FastFile without a name"))?;
+    let name = &name.as_bytes()[..name.len().min(31)];
+    let done = std::sync::atomic::AtomicU64::new(0);
+    // Um bloco que não diminui ainda precisa caber em 32 KB.
+    let chunks: Vec<&[u8]> = zone.chunks(0x7fc0).collect();
+    let run = |stream: usize| -> Result<Vec<Vec<u8>>> {
+        let mut cipher = Cipher::new(name, stream);
+        let mut all = Vec::new();
+        for chunk in chunks.iter().skip(stream).step_by(4) {
+            let mut data = Vec::with_capacity(0x8000);
+            flate2::read::DeflateEncoder::new(*chunk, flate2::Compression::best()).read_to_end(&mut data)?;
+            ensure(data.len() <= 0x8000, tr("Bloco de BO2 inválido", "Invalid BO2 block"))?;
+            cipher.close(&mut data);
+            all.push(data);
+            let n = done.fetch_add(chunk.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            ensure(progress(n), tr("Operação cancelada", "Operation cancelled"))?;
+        }
+        Ok(all)
+    };
+    let parts = streams(&run)?;
+    let order: Vec<&[u8]> = (0..chunks.len()).map(|i| parts[i % 4][i / 4].as_slice()).collect();
+    Ok(std::fs::write(out, joined(&order))?)
+}
+
+/// Um FF sem nenhum item, para receber os primeiros.
+pub fn blank(game: Game, name: &str, out: &Path) -> Result<()> {
+    let blocks = crate::schema::of(game).blocks.len();
+    // O tamanho do conteúdo, o das texturas de fora, o de cada bloco e, no conteúdo, as listas vazias.
+    let list = if game == Game::BlackOps2 { 24 } else { 16 };
+    let mut zone = vec![0; 8 + blocks * 4 + list];
+    zone[..4].copy_from_slice(&(list as u32).to_le_bytes());
+    zone[8..12].copy_from_slice(&(list as u32).to_le_bytes());
+    write(game, name, &zone, out, &|_| true)
+}
+
+/// Roda os quatro fluxos de um FF do BO2 ao mesmo tempo.
+fn streams(run: &(dyn Fn(usize) -> Result<Vec<Vec<u8>>> + Sync)) -> Result<Vec<Vec<Vec<u8>>>> {
+    std::thread::scope(|s| {
+        let all: Vec<_> = (0..4).map(|i| s.spawn(move || run(i))).collect();
+        all.into_iter().map(|t| t.join().unwrap_or_else(|_| bad(tr("Falha ao ler a zona", "Failed to read the zone")))).collect()
+    })
+}
+
+/// A cifra de um dos fluxos do BO2. A chave de cada bloco vem do nome do arquivo e do conteúdo dos blocos anteriores.
+struct Cipher {
+    hashes: Vec<u8>,
+    stream: usize,
+    next: usize,
+}
+
+impl Cipher {
+    fn new(name: &[u8], stream: usize) -> Self {
+        Self { hashes: (0..200 * 5 * 4).flat_map(|i| [name[i % name.len()]; 4]).collect(), stream, next: 0 }
+    }
+
+    fn slot(&self) -> usize {
+        (self.next % 200 * 4 + self.stream) * 20
+    }
+
+    fn mask(&self, data: &mut [u8]) {
+        salsa20(data, self.hashes[self.slot()..][..8].try_into().unwrap_or_default());
+    }
+
+    fn advance(&mut self, plain: &[u8]) {
+        use sha1::Digest;
+        self.next += 1;
+        let at = self.slot();
+        self.hashes[at..at + 20].iter_mut().zip(sha1::Sha1::digest(plain)).for_each(|(a, b)| *a ^= b);
+    }
+
+    /// Decifra um bloco.
+    fn open(&mut self, data: &mut [u8]) {
+        self.mask(data);
+        self.advance(data);
+    }
+
+    /// Cifra um bloco.
+    fn close(&mut self, data: &mut [u8]) {
+        let slot = self.slot();
+        let iv = self.hashes[slot..slot + 8].try_into().unwrap_or_default();
+        self.advance(data);
+        salsa20(data, iv);
+    }
+}
+
+/// O nome de um .ff, sem a extensão. Uma cópia guardada como `mod.ff.bak` ainda é o `mod`.
+pub fn stem(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let name = name.len().checked_sub(4).and_then(|n| name.split_at_checked(n)).filter(|x| x.1.eq_ignore_ascii_case(".bak") && x.0.contains('.')).map_or(&*name, |x| x.0);
+    name.rsplit_once('.').map_or(name, |x| x.0).to_owned()
 }
 
 /// BO2: quatro fluxos intercalados em blocos de até 32 KB, cifrados com Salsa20 e comprimidos.
 fn inflate_bo2(path: &Path, file: &[u8], progress: crate::zone::Progress) -> Result<Vec<u8>> {
-    let (mut at, mut name) = (12, path.file_stem().unwrap_or_default().to_string_lossy().into_owned().into_bytes());
+    let (mut at, mut name) = (12, stem(path).into_bytes());
     match slice(file, 0, 8)? {
         b"TAff0100" => {
             ensure(slice(file, 12, 8)? == b"PHEEBs71", tr("Cabeçalho de BO2 desconhecido", "Unknown BO2 header"))?;
@@ -256,17 +367,12 @@ fn inflate_bo2(path: &Path, file: &[u8], progress: crate::zone::Progress) -> Res
     }
     let (done, total) = (std::sync::atomic::AtomicU64::new(0), file.len() as u64);
     let run = |stream: usize| -> Result<Vec<Vec<u8>>> {
-        use sha1::Digest;
-        let mut hashes: Vec<u8> = (0..200 * 5 * 4).flat_map(|i| [name[i % name.len()]; 4]).collect();
+        let mut cipher = Cipher::new(&name, stream);
         let mut out = Vec::with_capacity(chunks[stream].len());
         for (i, chunk) in chunks[stream].iter().enumerate() {
-            let slot = |i: usize| (i % 200 * 4 + stream) * 20;
             let mut data = chunk.to_vec();
             if !plain {
-                let iv: [u8; 8] = hashes[slot(i)..slot(i) + 8].try_into().unwrap_or_default();
-                salsa20(&mut data, iv);
-                let hash = sha1::Sha1::digest(&data);
-                hashes[slot(i + 1)..slot(i + 1) + 20].iter_mut().zip(hash).for_each(|(a, b)| *a ^= b);
+                cipher.open(&mut data);
             }
             let mut raw = Vec::with_capacity(0x8000);
             let read = flate2::read::DeflateDecoder::new(&data[..]).take(0x8001).read_to_end(&mut raw);
@@ -283,12 +389,9 @@ fn inflate_bo2(path: &Path, file: &[u8], progress: crate::zone::Progress) -> Res
         }
         Ok(out)
     };
-    let parts = std::thread::scope(|s| {
-        let all: Vec<_> = (0..4).map(|i| s.spawn({ let run = &run; move || run(i) })).collect();
-        all.into_iter().map(|t| t.join().unwrap_or_else(|_| bad(tr("Falha ao ler a zona", "Failed to read the zone")))).collect::<Result<Vec<_>>>()
-    })?;
+    let parts = streams(&run)?;
     let size: usize = parts.iter().flatten().map(Vec::len).sum();
-    ensure(size as u64 <= 2 * MAX_ENTRY, tr("Zona grande demais", "Zone is too large"))?;
+    ensure(size as u64 <= 4 * MAX_ENTRY, tr("Zona grande demais", "Zone is too large"))?;
     let mut out = Vec::with_capacity(size);
     for i in 0..parts[0].len() {
         parts.iter().filter_map(|p| p.get(i)).for_each(|c| out.extend_from_slice(c));
@@ -371,4 +474,33 @@ fn sound_at(zone: &[u8], start: usize) -> Option<Sound> {
     };
     slice(zone, offset, info.size as usize).ok()?;
     Some(Sound { name, info, offset, head: start })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::zone::Zone;
+
+    #[test]
+    fn grava_e_le_de_volta_nos_tres_jogos() {
+        let dir = std::env::temp_dir().join(format!("codrar-ff-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Mais de 200 blocos por fluxo, para dar a volta na tabela da cifra, com trechos que não diminuem.
+        let mut seed = 7u32;
+        let data: Vec<u8> = (0..30_000_000u32).map(|i| if i >> 20 & 1 == 0 { seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); (seed >> 24) as u8 } else { (i >> 9) as u8 }).collect();
+        for (game, name) in [(Game::WorldAtWar, "mod"), (Game::BlackOps, "mod"), (Game::BlackOps2, "zm_um_nome_com_mais_de_trinta_e_uma_letras")] {
+            let file = dir.join(format!("{name}.ff"));
+            write(game, name, &data, &file, &|_| true).unwrap();
+            assert_eq!(detect(&file).unwrap(), game);
+            assert!(inflate(&file, &|_, _| true).unwrap() == data, "{game:?}");
+            // A cópia do original, que fica ao lado, também abre.
+            let kept = dir.join(format!("{name}.ff.bak"));
+            std::fs::copy(&file, &kept).unwrap();
+            assert!(inflate(&kept, &|_, _| true).unwrap() == data, "{game:?}");
+            blank(game, name, &file).unwrap();
+            let zone = Zone::open(&file, &|_, _| true).unwrap();
+            assert!(zone.assets.is_empty() && zone.leftover.iter().all(|&n| n == 0), "{game:?} {:?}", zone.leftover);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

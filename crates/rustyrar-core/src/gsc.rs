@@ -3,6 +3,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use codrar_formats::t;
@@ -15,6 +16,55 @@ const TOOL: [(&str, &[u8]); 1] = [("gsc-tool.exe.zst", include_bytes!("../assets
 
 /// Onde o cabeçalho de um script compilado diz em que posição está o nome dele.
 const NAME_AT: usize = 0x30;
+
+/// Num script compilado, a posição de cada nome e de cada texto ocupa 16 bits. O que passa daqui se perde, a começar
+/// pelos últimos `#include`, e o jogo para com "Unresolved external".
+pub const LIMIT: usize = 65_536;
+/// Um texto menor que isto nunca chega ao limite.
+pub(crate) const FAR: usize = 48_000;
+
+static MODERN: AtomicBool = AtomicBool::new(false);
+
+/// No modo Vanilla, que é o padrão, um script acima do limite é recusado. No Modern, o limite não existe.
+pub fn set_modern(on: bool) {
+    MODERN.store(on, Ordering::Relaxed);
+}
+
+pub fn modern() -> bool {
+    MODERN.load(Ordering::Relaxed)
+}
+
+/// Quantos bytes ocupam os nomes e os textos de um script compilado.
+pub fn names_size(data: &[u8]) -> Option<usize> {
+    let end = u32::from_le_bytes(data.get(0x0c..0x10)?.try_into().ok()?) as usize;
+    (is_compiled(data) && end <= data.len()).then_some(end)
+}
+
+/// Quantos bytes um script tem acima do limite, se ele vale.
+pub(crate) fn excess(data: &[u8]) -> Option<usize> {
+    names_size(data).filter(|_| !modern()).and_then(|n| n.checked_sub(LIMIT)).filter(|&n| n > 0)
+}
+
+/// Recusa um script compilado que passa do limite.
+pub(crate) fn fits(name: &str, data: &[u8]) -> Result<(), RustyRarError> {
+    let Some(over) = excess(data) else { return Ok(()) };
+    let (size, limit) = (LIMIT + over, LIMIT);
+    Err(RustyRarError::Other(t!(
+        "O script {name} passa do limite do jogo: os nomes e os textos dele somam {size} bytes, e o máximo é {limit}. Corte pelo menos {over} bytes, por exemplo encurtando nomes de variáveis. Ou, em Opções, mude o limite dos scripts para Modern.",
+        "The script {name} is over the game limit: its names and texts add up to {size} bytes, and the maximum is {limit}. Cut at least {over} bytes, for example by shortening variable names. Or, in Options, change the script limit to Modern."
+    )))
+}
+
+/// O mesmo, para scripts que ficam em texto no pacote: o jogo os compila ao abrir. Um erro de escrita não é assunto daqui.
+pub(crate) fn texts_fit(scripts: Vec<(String, Vec<u8>)>, cancel: &CancelToken) -> Result<(), RustyRarError> {
+    for one in scripts.into_iter().filter(|s| !modern() && s.1.len() > FAR) {
+        cancel.check()?;
+        if let Some(made) = compile(std::slice::from_ref(&one), cancel)?.remove(0).ok() {
+            fits(&one.0, &made)?;
+        }
+    }
+    Ok(())
+}
 
 /// Fica expandido enquanto o programa está aberto.
 static UNPACKED: Mutex<Option<TempDir>> = Mutex::new(None);
@@ -70,6 +120,12 @@ fn tool() -> Result<std::path::PathBuf, RustyRarError> {
 /// Compila scripts em texto para o BO2. Cada um vem com o caminho dele no jogo, que fica gravado no
 /// resultado, e a extensão diz se é de servidor (`.gsc`) ou de cliente (`.csc`).
 pub fn compile_all(scripts: &[(String, Vec<u8>)], cancel: &CancelToken) -> Result<Vec<Vec<u8>>, RustyRarError> {
+    let one = |((name, _), made): (&(String, Vec<u8>), Result<Vec<u8>, RustyRarError>)| made.and_then(|m| fits(name, &m).map(|()| m));
+    scripts.iter().zip(compile(scripts, cancel)?).map(one).collect()
+}
+
+/// Compila sem olhar o limite, e diz o erro de cada script.
+pub(crate) fn compile(scripts: &[(String, Vec<u8>)], cancel: &CancelToken) -> Result<Vec<Result<Vec<u8>, RustyRarError>>, RustyRarError> {
     let exe = tool()?;
     let work = TempDir::new()?;
     for (name, data) in scripts {
@@ -80,9 +136,7 @@ pub fn compile_all(scripts: &[(String, Vec<u8>)], cancel: &CancelToken) -> Resul
     let mut cmd = Command::new(&exe);
     cmd.args(["-m", "comp", "-g", "t6", "-s", "pc", "in"]);
     let (_, log) = tools::run(&mut cmd, work.path(), Some(Duration::from_secs(300)), cancel)?;
-    scripts
-        .iter()
-        .map(|(name, _)| {
+    let one = |(name, _): &(String, Vec<u8>)| {
             let made = work.path().join("compiled").join("t6").join(name);
             fs::read(made).ok().filter(|b| is_compiled(b)).ok_or_else(|| {
                 let file = name.rsplit('/').next().unwrap_or(name);
@@ -92,8 +146,34 @@ pub fn compile_all(scripts: &[(String, Vec<u8>)], cancel: &CancelToken) -> Resul
                 let why = why.split(" at in/").next().unwrap_or(why);
                 RustyRarError::Other(t!("O script {name} tem um erro e não foi compilado. {why}", "The script {name} has an error and was not compiled. {why}"))
             })
-        })
-        .collect()
+    };
+    Ok(scripts.iter().map(one).collect())
+}
+
+/// O primeiro erro de escrita de cada script em texto: a linha e o que o GSC Tool disse. Nada nos que estão certos.
+pub fn faults(scripts: &[(bool, &[u8])], cancel: &CancelToken) -> Result<Vec<Option<(usize, String)>>, RustyRarError> {
+    let exe = tool()?;
+    let work = TempDir::new()?;
+    let file = |i: usize| format!("{i}.{}", if scripts[i].0 { "csc" } else { "gsc" });
+    fs::create_dir(work.path().join("in"))?;
+    for (i, (_, data)) in scripts.iter().enumerate() {
+        fs::write(work.path().join("in").join(file(i)), data)?;
+    }
+    let mut cmd = Command::new(&exe);
+    cmd.args(["-m", "comp", "-y", "-g", "t6", "-s", "pc", "in"]);
+    let (_, log) = tools::run(&mut cmd, work.path(), Some(Duration::from_secs(300)), cancel)?;
+    let mut out = vec![None; scripts.len()];
+    for l in log.lines().filter(|l| l.contains("ERROR")) {
+        // `[ERROR]:compiler:in/12.gsc:3:9: unexpected token ';' at in/12.gsc`
+        let Some((name, rest)) = l.split_once("in/").and_then(|x| x.1.split_once("sc:")) else { continue };
+        let mut parts = rest.splitn(3, ':');
+        let line = parts.next().and_then(|n| n.parse().ok()).unwrap_or(1);
+        let why = parts.nth(1).unwrap_or(rest).split(" at in/").next().unwrap_or_default().trim();
+        if let Some(slot) = name.strip_suffix(['g', 'c']).and_then(|n| n.strip_suffix('.')).and_then(|n| out.get_mut(n.parse::<usize>().ok()?)) {
+            slot.get_or_insert((line, why.to_owned()));
+        }
+    }
+    Ok(out)
 }
 
 /// Descompila vários de uma vez. Cada entrada diz se o script é de cliente (`.csc`).
@@ -147,6 +227,20 @@ pub fn decompile_all(scripts: &[(bool, Vec<u8>)], cancel: &CancelToken) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mede_os_nomes_e_os_textos() {
+        // Cada texto diferente ocupa o tamanho dele e mais um byte.
+        let script = |n: usize| (0..n).fold("main()\n{\n".to_owned(), |t, i| t + &format!("    x = \"{i:04}{}\";\n", "a".repeat(60))) + "}\n";
+        let made = |n: usize| compile(&[("scripts/zm/a.gsc".into(), script(n).into_bytes())], &CancelToken::new()).unwrap().remove(0).unwrap();
+        let (small, big) = (made(900), made(1010));
+        assert_eq!(names_size(&big).unwrap() - names_size(&small).unwrap(), 110 * 65);
+        assert_eq!((excess(&small), excess(&big)), (None, Some(names_size(&big).unwrap() - LIMIT)));
+        assert!(fits("a.gsc", &big).unwrap_err().to_string().contains(&names_size(&big).unwrap().to_string()));
+        let text = |n: usize| vec![("scripts/zm/a.gsc".to_owned(), script(n).into_bytes())];
+        assert!(texts_fit(text(900), &CancelToken::new()).is_ok() && texts_fit(text(1010), &CancelToken::new()).is_err());
+        assert!(compile_all(&text(1010), &CancelToken::new()).is_err() && names_size(b"nada").is_none());
+    }
 
     #[test]
     fn o_codigo_sai_sem_o_cabecalho() {

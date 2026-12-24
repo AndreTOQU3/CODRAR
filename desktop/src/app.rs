@@ -4,12 +4,14 @@ use crate::config::Config;
 use crate::player::Player;
 use crate::edit::{self, Act, Clip, Edit, History, Next, Step};
 use crate::editor::{Loaded, NewFile};
+use crate::panels::Panel;
 use crate::preview::{self, Content, Reply, Request};
 use crate::suggest::Scripts;
 use crate::tabs::{After, Tabs};
-use crate::{Action, Startup, drag, shell, theme};
+use crate::tools::{Form, NewSounds, Slot, Work};
+use crate::{Action, Startup, drag, shell, solid, theme};
 use eframe::egui;
-use rustyrar_core::cod::{lang::{english, tr}, t};
+use rustyrar_core::cod::{fastfile::Game, lang::{english, tr}, mesh::{Look, Mode}, t};
 use rustyrar_core::*;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -132,6 +134,7 @@ pub enum Task {
     Test(PathBuf, Option<String>),
     Edit(Box<Edit>),
     Apply(Box<edit::Apply>),
+    Tool(Work),
 }
 
 pub struct Job {
@@ -165,9 +168,13 @@ pub enum Dialog {
     Create(NewArchive),
     /// O aviso antes de mudar um pacote: o que muda, quais itens e onde.
     Warn(Act, String, PathBuf, Box<Next>),
+    /// Arquivos soltos na janela, quando há mais de uma coisa a fazer com eles.
+    Dropped(crate::drop::Dropped),
     /// Gravar as mudanças nos pacotes. `outside` são os que outro programa também mudou. Com `quit`, a janela está fechando.
     Apply { packages: Vec<PathBuf>, outside: Vec<PathBuf>, quit: bool },
     NewFile(NewFile),
+    /// Uma das janelas do menu Ferramentas.
+    Tool(Form),
     /// Há textos no editor que não foram salvos, e a pessoa quer sair deles.
     Unsaved(After),
     /// Arquivos do disco que vão para a Lixeira.
@@ -180,11 +187,29 @@ pub enum Dialog {
 
 pub enum Pick {
     Open(PathBuf),
+    /// Uma pasta para carregar inteira.
+    Load(PathBuf),
     ExtractTo(PathBuf),
     Inputs(Vec<PathBuf>),
     /// Arquivos a inserir e a pasta do pacote que os recebe.
     Insert(Vec<PathBuf>, String),
     Output(PathBuf),
+    /// Uma pasta para a janela de uma ferramenta.
+    Tool(Slot, PathBuf),
+    /// O pacote que será comparado com o aberto.
+    Other(PathBuf),
+    /// Áudios que viram sons novos.
+    Sounds(Vec<PathBuf>),
+    /// O .glb que vira um modelo novo.
+    Model(PathBuf),
+    /// O .glb que fica no lugar de um modelo, e o nome dele.
+    Swap(PathBuf, String),
+    /// O .ff de onde vêm os modelos de uma animação.
+    House(PathBuf),
+    /// O .glb com o movimento novo de uma animação.
+    Motion(PathBuf),
+    /// Onde fica um jogo.
+    Game(Game, PathBuf),
 }
 
 /// O que um trabalho terminado mostra na janela.
@@ -202,6 +227,9 @@ pub struct Outcome {
     pub saved: Option<edit::Saved>,
     /// A marca de cada texto que o editor gravou.
     pub prints: Vec<Option<u64>>,
+    /// Pacotes criados, e os que mudaram de nome: o caminho antigo e o novo.
+    pub made: Vec<PathBuf>,
+    pub moved: Vec<(PathBuf, PathBuf)>,
 }
 
 /// Como a janela fica quando o pacote ou a pasta reabre depois de uma mudança.
@@ -233,6 +261,27 @@ pub enum Msg {
     Scripts(Scripts),
     /// O primeiro texto da fila do editor foi lido.
     Text { password: Option<String>, result: Result<Loaded, RustyRarError> },
+    /// O que há na pasta de um projeto, com as escolhas que valiam quando ela foi lida.
+    Plan(PathBuf, Box<project::Project>, Result<project::Plan, String>),
+    /// Os áudios escolhidos, prontos para a pessoa dizer como tocam.
+    Audio(Result<Box<NewSounds>, RustyRarError>),
+    /// O .glb que vai virar um modelo foi lido.
+    Figure(Result<Box<crate::figure::Figure>, RustyRarError>),
+    /// Os modelos do .ff que a pessoa abriu para escolher um.
+    Models(Result<Box<crate::figure::Choose>, RustyRarError>),
+    /// Uma busca nos textos: o que foi procurado, em que versão do pacote e o que achou.
+    Found(String, Option<PathBuf>, Result<texts::Hits, RustyRarError>),
+    Compared(PathBuf, PathBuf, Result<compare::Compared, RustyRarError>),
+    /// As linhas que mudam num item dos dois pacotes, ou por que não dá para mostrar.
+    Lines(String, Result<Vec<Option<compare::Line>>, String>),
+    Sounds(PathBuf, Option<PathBuf>, Result<Vec<sounds::Sound>, RustyRarError>),
+    Checked(Box<crate::checkup::Checked>),
+    Verified(Box<crate::verify::Verified>),
+    Located(scripts::Wanted, Result<scripts::Found, RustyRarError>),
+    /// O índice de um jogo inteiro.
+    Library(Game, Result<library::Library, RustyRarError>),
+    /// Uma pasta inteira foi lida.
+    Loaded(Result<Box<crate::shelf::Loaded>, RustyRarError>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -253,6 +302,39 @@ pub struct View {
     pub pan: egui::Vec2,
     /// Ponto em que a reprodução atual começou.
     pub from: Duration,
+    /// Quantas vezes o som vai ficar mais alto no jogo.
+    pub gain: f32,
+    /// De onde se vê um modelo, e como estava o desenho que está em `texture`.
+    pub look: Look,
+    pub drawn: Option<solid::Drawn>,
+    /// Mostra o texto de um modelo em vez da forma.
+    pub data: bool,
+    /// A animação que está tocando, e os modelos que a pessoa escolheu para ela.
+    pub play: crate::motion::Play,
+    pub cast: Option<rustyrar_core::scene::Cast>,
+    pub house: Option<PathBuf>,
+}
+
+impl View {
+    pub fn new(name: String, request: (PathBuf, Option<String>)) -> Self {
+        Self {
+            name,
+            request,
+            reply: None,
+            texture: None,
+            channels: Channels::Rgba,
+            zoom: 0.0,
+            pan: egui::Vec2::ZERO,
+            from: Duration::ZERO,
+            gain: 1.0,
+            look: Look::default(),
+            drawn: None,
+            data: false,
+            play: Default::default(),
+            cast: None,
+            house: None,
+        }
+    }
 }
 
 pub struct App {
@@ -289,9 +371,17 @@ pub struct App {
     /// O botão foi solto fora da janela.
     dropped_outside: bool,
     ask_target: bool,
-    want_item: Option<String>,
+    pub want_item: Option<String>,
     back: Option<Back>,
     pub clip: Option<Clip>,
+    /// O que aparece no lugar da lista.
+    pub panel: Option<Panel>,
+    /// Como a pessoa escolheu ver os modelos: com texturas, só a forma ou com linhas.
+    pub view_mode: Mode,
+    /// A pasta que a pessoa carregou inteira.
+    pub loaded: Option<crate::shelf::Loaded>,
+    /// Áudios que viram sons novos assim que nada mais estiver na frente.
+    pub audio: Vec<PathBuf>,
     pub tabs: Tabs,
     /// As observações que a pessoa já viu.
     told: HashSet<String>,
@@ -302,6 +392,7 @@ pub struct App {
     pub leaving: bool,
     title: String,
     capture: Option<PathBuf>,
+    show: Option<String>,
     settled: u32,
 }
 
@@ -385,6 +476,9 @@ fn read_folder(dir: &Path) -> Result<Vec<Row>, String> {
 impl App {
     pub fn new(ctx: egui::Context, startup: Startup) -> Self {
         let cfg = Config::load();
+        for (game, root) in &cfg.games {
+            games::set(*game, Some(root.clone()));
+        }
         theme::fonts(&ctx);
         theme::apply(&ctx, cfg.theme);
         let (tx, rx) = channel();
@@ -426,6 +520,10 @@ impl App {
             want_item: startup.item,
             back: None,
             clip: None,
+            panel: None,
+            view_mode: Mode::default(),
+            loaded: None,
+            audio: Vec::new(),
             tabs: Tabs::default(),
             told: HashSet::new(),
             history: History::default(),
@@ -433,6 +531,7 @@ impl App {
             leaving: false,
             title: String::new(),
             capture: startup.capture,
+            show: startup.show,
             settled: 0,
         };
         app.browse(folder);
@@ -700,6 +799,7 @@ impl App {
     pub fn settings_changed(&mut self) {
         self.cfg.save();
         self.cfg.apply_language();
+        self.cfg.apply_scripts();
         // O menu do Explorer acompanha o idioma. Num teste, ele não pode ser tocado.
         if !cfg!(test) {
             shell::repair();
@@ -758,16 +858,15 @@ impl App {
             Some(d) => (d.path.clone(), Some(row.path.clone())),
             None => (PathBuf::from(&row.path), None),
         };
-        self.view = Some(View {
-            name: row.name.rsplit('/').next().unwrap_or(&row.name).to_owned(),
-            request,
-            reply: None,
-            texture: None,
-            channels: Channels::Rgba,
-            zoom: 0.0,
-            pan: egui::Vec2::ZERO,
-            from: Duration::ZERO,
-        });
+        // Ao passar de um modelo para outro, a pessoa continua vendo do mesmo jeito.
+        let mode = self.view_mode;
+        let mut view = View::new(row.name.rsplit('/').next().unwrap_or(&row.name).to_owned(), request);
+        view.look.mode = mode;
+        self.view = Some(view);
+        if let Some(from) = row.empty.then(|| self.lent(&row.path)).flatten() {
+            // O conteúdo está em outro arquivo da pasta carregada.
+            return self.preview_from(&from, &row.path);
+        }
         if row.empty {
             self.serial += 1;
             let text = tr("Este item é só uma referência: o conteúdo está em outro pacote do jogo.", "This item is only a reference: its content is in another game package.");
@@ -783,9 +882,10 @@ impl App {
         let Some(v) = &mut self.view else { return };
         v.reply = None;
         self.serial += 1;
-        let (file, entry) = v.request.clone();
+        let ((file, entry), data) = (v.request.clone(), v.data);
+        let (cast, house) = (v.cast.clone(), v.house.clone());
         let password = self.doc.as_ref().and_then(|d| d.password.clone());
-        let _ = self.preview_tx.send(Request { serial: self.serial, file, entry, password });
+        let _ = self.preview_tx.send(Request { serial: self.serial, file, entry, password, data, cast, house });
     }
 
     pub fn sound(&self) -> Option<Arc<cod::audio::Pcm>> {
@@ -807,11 +907,40 @@ impl App {
 
     pub fn play_from(&mut self, at: Duration) {
         if let Some(pcm) = self.sound() {
-            self.player.play(&pcm, at, self.cfg.volume);
+            self.player.play(&pcm, at, self.cfg.volume, self.view.as_ref().map_or(1.0, |v| v.gain));
             if let Some(v) = &mut self.view {
                 v.from = at;
             }
         }
+    }
+
+    /// Por que o volume do som da prévia não pode ser gravado no pacote.
+    pub fn cannot_volume(&self) -> Option<&'static str> {
+        let entry = self.view.as_ref().and_then(|v| v.request.1.as_deref().filter(|_| self.doc.as_ref().is_some_and(|d| d.path == v.request.0)));
+        let Some(entry) = entry else { return Some(tr("Este som não está no pacote aberto. Salve em WAV para ficar com este volume", "This sound is not in the open package. Save it as WAV to keep this volume")) };
+        if !self.editable() {
+            return Some(tr("Este formato só pode ser lido", "This format can only be read"));
+        }
+        if !matches!(entry.rsplit('.').next().unwrap_or_default().to_ascii_lowercase().as_str(), "wav" | "flac") {
+            return Some(tr("Este tipo de som não muda de volume dentro do pacote. Salve em WAV e insira de novo", "This type of sound cannot change its volume inside the package. Save it as WAV and insert it again"));
+        }
+        if !self.cfg.edit_mode {
+            return Some(tr("Ligue o Modo de edição", "Turn on Edit mode"));
+        }
+        None
+    }
+
+    /// Grava no pacote o som da prévia com o volume escolhido.
+    pub fn keep_volume(&mut self) {
+        if self.cannot_volume().is_some() || self.job.is_some() {
+            return;
+        }
+        let (Some(d), Some(v)) = (&self.doc, &self.view) else { return };
+        let Some(entry) = v.request.1.clone() else { return };
+        let mut e = Edit::new(Act::Tune, edit::counted(std::slice::from_ref(&entry)), &d.path);
+        e.change = Some(ChangeOptions { archive: d.path.clone(), louder: vec![(entry, v.gain)], exact: true, password: d.password.clone(), ..Default::default() });
+        self.player.stop();
+        self.warn(e);
     }
 
     pub fn toggle_play(&mut self) {
@@ -934,10 +1063,21 @@ impl App {
         if inputs.is_empty() || self.edit_off() {
             return;
         }
+        // Num .ff, um áudio que ele ainda não tem vira um som novo, e a pessoa escolhe como ele toca.
+        let (audio, inputs) = self.new_audio(&inputs);
+        if let ([one], true) = (&inputs[..], audio.is_empty() && folder.is_empty()) {
+            if self.new_model(one) {
+                return self.model_from(one.clone(), None, None);
+            }
+        }
+        if inputs.is_empty() {
+            return self.sounds_from(audio);
+        }
         let Some(d) = &self.doc else { return };
         let names: Vec<String> = inputs.iter().map(|p| p.to_string_lossy().into_owned()).collect();
         let mut e = Edit::new(Act::Insert, edit::counted(&names), &d.path);
         e.change = Some(ChangeOptions { archive: d.path.clone(), inputs, folder, password: d.password.clone(), existing: self.existing(), ..Default::default() });
+        e.audio = audio;
         // Num formato que só pode ser lido, a explicação vem sem o aviso.
         if d.listing.format.supports_insert() { self.warn(e) } else { self.run(Task::Edit(Box::new(e))) }
     }
@@ -1020,6 +1160,7 @@ impl App {
             Task::Create(o) => t!("Criando {}", "Creating {}", file_name(&o.output_path)),
             Task::Test(p, _) => t!("Testando {}", "Testing {}", file_name(p)),
             Task::Edit(e) => e.title(),
+            Task::Tool(w) => w.title(),
             Task::Apply(a) => t!("Aplicando as alterações em {}", "Applying the changes to {}", edit::named(&a.packages.iter().map(|p| p.0.clone()).collect::<Vec<_>>())),
         };
         if let Task::Edit(e) = &mut task {
@@ -1063,6 +1204,7 @@ impl App {
             }),
             Task::Edit(e) => edit::perform(e, tracker, cancel),
             Task::Apply(a) => edit::save(a, tracker, cancel),
+            Task::Tool(w) => w.run(tracker, cancel),
             Task::Test(p, pw) => test_archive(p, pw.as_deref(), tracker, cancel).and_then(|s| {
                 if s.ok {
                     let (n, time) = (s.files_tested, secs(s.elapsed_ms));
@@ -1099,7 +1241,7 @@ impl App {
                             c.password = Some(text);
                         }
                     }
-                    Task::Create(_) | Task::Apply(_) => {}
+                    Task::Create(_) | Task::Apply(_) | Task::Tool(_) => {}
                 }
                 self.run(t);
             }
@@ -1116,14 +1258,17 @@ impl App {
             _ => None,
         };
         if convert && source.is_none() {
-            let ext = if matches!(r.content, Content::Image(_)) { "png" } else { "wav" };
+            let ext = if matches!(r.content, Content::Image(_) | Content::Model(_) | Content::Anim(_)) { "png" } else { "wav" };
             name = format!("{}.{ext}", name.rsplit_once('.').map_or(name.as_str(), |x| x.0));
         }
         let image = match &r.content {
             Content::Image(i) if convert => Some(i.clone()),
+            Content::Model(s) if convert => Some(Arc::new(solid::picture(&s.model, &s.textures, &v.look))),
+            Content::Anim(s) if convert => s.at(v.play.frame, v.play.walk, 0).zip(s.scene.as_ref()).map(|(m, c)| Arc::new(solid::picture(&m, &c.textures, &v.look))),
             _ => None,
         };
-        let pcm = self.sound().filter(|_| convert);
+        let gain = v.gain;
+        let pcm = self.sound().filter(|_| convert).map(|p| if gain == 1.0 { p } else { Arc::new(p.louder(gain)) });
         self.pick(move || {
             let path = rfd::FileDialog::new().set_title(tr("Salvar como", "Save as")).set_file_name(name).save_file()?;
             let data = match (image, pcm, source) {
@@ -1157,6 +1302,12 @@ impl App {
             }
             let sound = matches!(r.content, Content::Audio(_));
             if let Some(v) = &mut self.view {
+                if let Content::Model(s) = &r.content {
+                    v.look = Look { mode: v.look.mode, ..Look::of(&s.model) };
+                }
+                if let (Content::Anim(s), None) = (&r.content, v.drawn) {
+                    v.look = Look { mode: v.look.mode, eyes: s.first_person, ..Look::default() };
+                }
                 v.reply = Some(r);
             }
             if sound && self.cfg.autoplay {
@@ -1213,7 +1364,16 @@ impl App {
                 Ok(listing) => {
                     self.clear_place();
                     self.cfg.remember(&path);
+                    if let (Some(game), Some(root)) = (solid::game_of(&path), games::of(&path)) {
+                        self.set_game(game, &root);
+                    }
                     self.status.clear();
+                    // Depois de uma mudança no pacote, a busca no jogo continua aberta.
+                    let changed = self.back.is_some();
+                    self.panel.take_if(|p| p.archive().map_or(!changed, |a| a != path));
+                    if let Some(l) = &mut self.loaded {
+                        l.tree.package_read(&path, &listing, self.cfg.hide_references);
+                    }
                     self.doc = Some(Doc { path, listing, password, dir: String::new(), counts: BTreeMap::new() });
                     self.recount();
                     self.refresh();
@@ -1239,7 +1399,11 @@ impl App {
             Msg::Folder(dir, result) if self.loading.as_ref() == Some(&dir) => match result {
                 Ok(rows) => {
                     self.clear_place();
+                    self.panel = None;
                     self.doc = None;
+                    if let Some(l) = &mut self.loaded {
+                        l.tree.folder_read(&dir, &rows);
+                    }
                     self.folder = dir;
                     self.folder_rows = rows;
                     self.refresh();
@@ -1260,7 +1424,7 @@ impl App {
             Msg::Done(task, result) => {
                 self.job = None;
                 match result {
-                    Ok(Outcome { text, folder, mut notes, fresh, changed, step, base, saved, prints }) => {
+                    Ok(Outcome { text, folder, mut notes, fresh, changed, step, base, saved, prints, made, moved }) => {
                         // Quem salva no editor várias vezes não precisa ler a mesma observação em todas.
                         if matches!(&task, Task::Edit(e) if !e.write.is_empty()) {
                             notes.retain(|n| !self.told.contains(n));
@@ -1273,14 +1437,25 @@ impl App {
                                 d.password = o.password.clone();
                             }
                         }
+                        if let Task::Tool(w) = &task {
+                            self.tool_done(w, made, moved, text.clone());
+                        }
                         if let Task::Edit(e) = task {
                             if let Some(s) = step {
                                 self.history.push(s, base);
                             }
+                            self.renamed(&e);
+                            self.audio.clone_from(&e.audio);
                             self.used(e.once);
                             self.text_saved(&e, &prints);
                             self.reload(text.clone(), &changed, fresh);
                             self.text_settled();
+                            if let (Some((item, _)), Some(b)) = (e.change.as_ref().and_then(|c| c.louder.first()), &mut self.back) {
+                                b.item = Some(item.clone());
+                            }
+                            if let (Some((_, to)), Some(b)) = (e.change.as_ref().and_then(|c| c.rename.first()), &mut self.back) {
+                                b.item = Some(to.clone());
+                            }
                             let shown = e.write.iter().find(|w| self.tabs.current().is_some_and(|t| t.wrote(w)));
                             if let Some(w) = shown.or(e.write.first()) {
                                 let item = w.entry.clone().unwrap_or_else(|| w.archive.to_string_lossy().into_owned());
@@ -1328,6 +1503,67 @@ impl App {
                 }
             }
             Msg::Text { password, result } => self.text_loaded(password, result),
+            Msg::Plan(dir, project, plan) => self.plan_read(&dir, &project, plan),
+            Msg::Audio(r) => {
+                self.job = None;
+                self.status.clear();
+                match r {
+                    Ok(n) => self.dialog = Some(Dialog::Tool(Form::Sounds(*n))),
+                    Err(e) => self.stopped(e),
+                }
+            }
+            Msg::Figure(r) => {
+                self.job = None;
+                self.status.clear();
+                match r {
+                    Ok(f) => self.dialog = Some(Dialog::Tool(Form::Model(f))),
+                    Err(e) => self.stopped(e),
+                }
+            }
+            Msg::Models(r) => {
+                self.job = None;
+                self.status.clear();
+                match r {
+                    Ok(c) => self.dialog = Some(Dialog::Tool(Form::Choose(c))),
+                    Err(e) => self.stopped(e),
+                }
+            }
+            Msg::Found(text, version, r) => {
+                self.job = None;
+                match r {
+                    Ok(hits) => self.found(text, version, hits),
+                    Err(e) => self.stopped(e),
+                }
+            }
+            Msg::Compared(archive, other, r) => {
+                self.job = None;
+                match r {
+                    Ok(c) => self.compared(archive, other, c),
+                    Err(e) => self.stopped(e),
+                }
+            }
+            Msg::Checked(c) => {
+                self.job = None;
+                self.checked(*c);
+            }
+            Msg::Located(want, r) => {
+                self.job = None;
+                self.located(want, r);
+            }
+            Msg::Verified(v) => {
+                self.job = None;
+                self.verified(*v);
+            }
+            Msg::Library(game, r) => {
+                self.job = None;
+                self.library_read(game, r);
+            }
+            Msg::Loaded(r) => {
+                self.job = None;
+                self.folder_loaded(r);
+            }
+            Msg::Lines(path, lines) => self.lines_read(&path, lines),
+            Msg::Sounds(archive, version, r) => self.sounds_read(&archive, version, r),
             Msg::Copied(r) => {
                 self.result_folder = None;
                 self.status = match r {
@@ -1357,15 +1593,57 @@ impl App {
                 self.picking = false;
                 match p {
                     Some(Pick::Open(p)) => self.open(p),
+                    Some(Pick::Load(p)) => self.load_folder(vec![p]),
                     Some(Pick::ExtractTo(p)) => self.extract(ExtractTarget::Custom(p), true),
                     Some(Pick::Inputs(p)) => self.new_archive(p),
                     Some(Pick::Insert(p, folder)) => self.insert(p, folder),
+                    Some(Pick::Tool(slot, p)) => self.folder_chosen(slot, p),
+                    Some(Pick::Other(p)) => self.compare_with(p),
+                    Some(Pick::Sounds(p)) => self.sounds_from(p),
+                    Some(Pick::Model(p)) => self.model_file(p, None),
+                    Some(Pick::Swap(p, name)) => self.model_file(p, Some(name)),
+                    Some(Pick::House(p)) => self.house_chosen(p),
+                    Some(Pick::Motion(p)) => self.motion_from(p),
+                    Some(Pick::Game(game, p)) => self.game_chosen(game, &p),
                     Some(Pick::Output(p)) => {
                         if let Some(Dialog::Create(n)) = &mut self.dialog {
                             n.output = p;
                         }
                     }
                     None => {}
+                }
+            }
+        }
+    }
+
+    /// Um trabalho que só lê não deu certo, ou a pessoa cancelou.
+    pub fn stopped(&mut self, e: RustyRarError) {
+        self.status.clear();
+        match e {
+            RustyRarError::Cancelled => self.status = tr("Operação cancelada.", "Operation cancelled.").into(),
+            e => self.dialog = Some(Dialog::Error(sentence(&e.to_string()))),
+        }
+    }
+
+    /// O texto que fica embaixo quando o que está abrindo terminar de abrir.
+    pub fn say_after(&mut self, status: String) {
+        self.back = Some(Back { dir: String::new(), status, inputs: Vec::new(), filter: None, search: String::new(), row: 0, item: None });
+    }
+
+    /// As abas de um item que mudou de nome, ou de uma pasta que mudou de nome, continuam sendo dele.
+    fn renamed(&mut self, e: &Edit) {
+        if let Some((from, to)) = &e.rename {
+            for t in self.tabs.all.iter_mut().filter(|t| t.entry.is_none()) {
+                if let Ok(rest) = t.file.strip_prefix(from) {
+                    t.file = if rest.as_os_str().is_empty() { to.clone() } else { to.join(rest) };
+                }
+            }
+        }
+        for (c, (from, to)) in e.change.iter().flat_map(|c| c.rename.iter().map(move |r| (c, r))) {
+            for t in self.tabs.all.iter_mut().filter(|t| t.file == c.archive) {
+                let rest = t.entry.as_deref().and_then(|x| x.strip_prefix(from.as_str())).filter(|r| r.is_empty() || r.starts_with('/'));
+                if let Some(new) = rest.map(|r| format!("{to}{r}")) {
+                    t.entry = Some(new);
                 }
             }
         }
@@ -1383,8 +1661,16 @@ impl App {
 
     fn capture_when_ready(&mut self) {
         let Some(path) = self.capture.clone() else { return };
-        let busy = self.loading.is_some() || self.job.is_some() || !self.tabs.queue.is_empty() || self.view.as_ref().is_some_and(|v| v.reply.is_none());
+        let busy = self.loading.is_some() || self.job.is_some() || self.tool_busy() || !self.tabs.queue.is_empty() || self.view.as_ref().is_some_and(|v| v.reply.is_none());
         self.settled = if busy { 0 } else { self.settled + 1 };
+        if self.settled == 5 {
+            if let Some(what) = self.show.take() {
+                self.settled = 0;
+                let (now, rest) = what.split_once(';').unwrap_or((&what, ""));
+                self.show = Some(rest.to_owned()).filter(|r| !r.is_empty());
+                self.show_tool(now);
+            }
+        }
         if self.settled == 15 {
             let ctx = self.ctx.clone();
             self.ctx.request_screenshot(move |i| {
@@ -1529,14 +1815,16 @@ mod tests {
         }
 
         fn settle(&mut self) {
-            for _ in 0..400 {
+            // Na primeira vez, o antivírus confere os programas que o CODRAR usa, e isso demora.
+            for _ in 0..1500 {
                 self.frame(vec![]);
-                if self.app.loading.is_none() && self.app.job.is_none() && self.app.tabs.queue.is_empty() && self.app.tabs.after.is_none() && self.app.view.as_ref().is_none_or(|v| v.reply.is_some()) {
+                if self.app.loading.is_none() && self.app.job.is_none() && !self.app.tool_busy() && self.app.tabs.queue.is_empty() && self.app.tabs.after.is_none() && self.app.view.as_ref().is_none_or(|v| v.reply.is_some()) {
                     return self.frame(vec![]);
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
-            panic!("a janela não terminou de carregar");
+            let a = &self.app;
+            panic!("a janela não terminou de carregar: abrindo {}, trabalho {}, ferramenta {}, fila {:?}, prévia {:?}, {}", a.loading.is_some(), a.job.is_some(), a.tool_busy(), a.tabs.queue.len(), a.view.as_ref().map(|v| (&v.name, v.reply.is_some())), a.status);
         }
 
         /// O X da janela.
@@ -1696,7 +1984,10 @@ mod tests {
             w.key(key, m);
             assert!(w.app.status.starts_with("Ligue o Modo de edição") && w.app.dialog.is_none() && w.app.clip.is_none(), "{key:?}");
         }
+        // Um arquivo solto pergunta, e cancelar deixa tudo como estava.
         w.drop_files(&[&base.join("destino/ja.txt")]);
+        assert!(w.shows("O que fazer com ja.txt?") && w.shows("Só abrir") && w.shows("Colocar ou trocar liga o Modo de edição."), "{:?}", w.seen);
+        w.click("Cancelar", Primary, 1);
         for button in ["Editar ⏷", "+"] {
             w.click(button, Primary, 1);
         }
@@ -1849,7 +2140,7 @@ mod tests {
         w.click("Refazer", Primary, 1);
         assert!(bytes(&zip) == first && w.app.status == "Modo de edição desligado.");
         w.click("Opções", Primary, 1);
-        w.click("Modo de edição: inserir, criar, editar, apagar, copiar, colar, desfazer", Primary, 1);
+        w.click("Modo de edição: inserir, criar, editar, renomear, apagar, copiar, colar, desfazer", Primary, 1);
         w.click("Fechar", Primary, 1);
         assert!(w.app.cfg.edit_mode);
 
@@ -2097,7 +2388,7 @@ mod tests {
 
         // Cada aviso liga e desliga em Opções.
         w.click("Opções", Primary, 1);
-        for text in ["Inserir, criar, colar, recortar ou apagar itens de um pacote", "Substituir itens de um pacote que têm o mesmo nome", "Aplicar as alterações no arquivo original", "Substituir arquivos do disco ao extrair"] {
+        for text in ["Inserir, criar, renomear, colar, recortar ou apagar itens de um pacote", "Substituir itens de um pacote que têm o mesmo nome", "Aplicar as alterações no arquivo original", "Substituir arquivos do disco ao extrair"] {
             w.click(text, Primary, 1);
         }
         let c = &w.app.cfg;
@@ -2980,7 +3271,8 @@ mod tests {
         let new = base.join("novo.txt");
         std::fs::write(&new, "novo").unwrap();
         w.drop_files(&[&new]);
-        assert!(w.app.dialog.is_none() && w.app.status.starts_with("Ligue o Modo de edição"));
+        assert!(w.shows("Colocar em teste.zip") && !w.app.cfg.edit_mode);
+        w.click("Cancelar", Primary, 1);
         w.click("Modo de edição", Primary, 1);
         w.drop_files(&[&new]);
         assert!(w.seen.iter().any(|s| s.0.starts_with("Não é seguro inserir arquivos nos arquivos originais do jogo")));
@@ -3011,7 +3303,7 @@ mod tests {
         let place = w.at("Idioma");
         w.settle();
         assert_eq!(w.at("Idioma"), place);
-        w.click("Inserir, criar, colar, recortar ou apagar itens de um pacote", Primary, 1);
+        w.click("Inserir, criar, renomear, colar, recortar ou apagar itens de um pacote", Primary, 1);
         w.click("Fechar", Primary, 1);
         assert!(w.app.cfg.warn_insert);
         w.drop_files(&[&new]);
@@ -3025,6 +3317,946 @@ mod tests {
         assert_eq!(w.app.doc.as_ref().unwrap().path, other);
         assert!(w.shows("Alterações ainda não gravadas em teste.zip"));
         pending::set(&zip, None);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Um pacote aberto, com o modo de edição ligado e sem os avisos.
+    fn window(open: Option<PathBuf>) -> Window {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::new(ctx, Startup { open, ..Default::default() });
+        app.cfg = Config { language: crate::config::Language::Portugues, edit_mode: true, warn_insert: false, warn_apply: false, ..Config::default() };
+        app.cfg.apply_language();
+        let mut w = Window { app, time: 0.0, seen: Vec::new(), closing: false };
+        w.settle();
+        w
+    }
+
+    const CTRL: Modifiers = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+    const CTRL_SHIFT: Modifiers = Modifiers { ctrl: true, command: true, shift: true, ..Modifiers::NONE };
+
+    fn wav(path: &Path, seconds: u32) {
+        let data: Vec<u8> = (0..seconds * 22050).flat_map(|i| (((i as f32 * 0.1).sin() * 9000.0) as i16).to_le_bytes()).collect();
+        let mut out = b"RIFF".to_vec();
+        out.extend((36 + data.len() as u32).to_le_bytes());
+        out.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+        out.extend(22050u32.to_le_bytes());
+        out.extend(44100u32.to_le_bytes());
+        out.extend(b"\x02\0\x10\0data");
+        out.extend((data.len() as u32).to_le_bytes());
+        out.extend(data);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn mostra_um_modelo_em_3d() {
+        let base = std::env::temp_dir().join(format!("codrar-modelo-{}", std::process::id()));
+        let _alone = alone(&base);
+        // Um triângulo de pé, com uma imagem que falta.
+        let mut bin: Vec<u8> = [[0f32, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 2.0, 0.5]].iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+        let mut json = concat!(
+            r#"{"asset":{"version":"2.0"},"nodes":[{"mesh":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"material":0}]}],"#,
+            r#""materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}],"textures":[{"source":0}],"images":[{"uri":"pano.dds"}],"#,
+            r#""bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}]}"#
+        ).as_bytes().to_vec();
+        json.resize(json.len().next_multiple_of(4), b' ');
+        let mut glb = b"glTF".to_vec();
+        glb.extend([2, 28 + json.len() + bin.len(), json.len()].iter().flat_map(|&n| (n as u32).to_le_bytes()));
+        glb.extend(b"JSON");
+        glb.append(&mut json);
+        glb.extend((bin.len() as u32).to_le_bytes());
+        glb.extend(b"BIN\0");
+        glb.append(&mut bin);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("peca.glb"), glb).unwrap();
+
+        let mut w = window(None);
+        w.app.browse(base.clone());
+        w.settle();
+        w.click_row("peca.glb", PointerButton::Primary, 1);
+        assert!(w.shows("1 triângulo · 3 vértices") && w.shows("Falta 1 textura: a imagem não está no pacote nem nos arquivos do jogo ou do mod.") && !w.shows("Ver os dados"), "{:?}", w.seen);
+        let look = |w: &Window| w.app.view.as_ref().unwrap().look;
+        let first = look(&w);
+        assert!(w.app.view.as_ref().unwrap().drawn.is_some_and(|d| d.0 == first && d.1[0] > 100));
+
+        // Arrastar gira, a roda aproxima, e o duplo clique volta ao começo.
+        let middle = egui::pos2(1080.0, 520.0);
+        w.sweep(middle, middle + egui::vec2(60.0, 30.0), Modifiers::NONE);
+        let turned = look(&w);
+        assert!(turned.yaw < first.yaw && turned.pitch > first.pitch && turned.zoom == first.zoom, "{turned:?}");
+        w.frame(vec![Event::PointerMoved(middle), Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, 120.0), modifiers: Modifiers::NONE, phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown }]);
+        w.settle();
+        assert!(look(&w).zoom > 1.0);
+        for _ in 0..2 {
+            w.press(middle, PointerButton::Primary, true);
+            w.press(middle, PointerButton::Primary, false);
+        }
+        w.settle();
+        assert_eq!(look(&w), first);
+
+        // O jeito de ver continua no próximo modelo.
+        w.click("Linhas", PointerButton::Primary, 1);
+        assert_eq!(w.app.view_mode, Mode::Lines);
+        std::fs::copy(base.join("peca.glb"), base.join("outra.glb")).unwrap();
+        w.app.browse(base.clone());
+        w.settle();
+        w.click_row("outra.glb", PointerButton::Primary, 1);
+        assert_eq!(look(&w), Look { mode: Mode::Lines, ..first });
+        let v = w.app.view.as_ref().unwrap();
+        let Some(Content::Model(scene)) = v.reply.as_ref().map(|r| &r.content) else { panic!("sem modelo") };
+        let picture = solid::picture(&scene.model, &scene.textures, &v.look);
+        assert!(picture.rgba[3] == 0 && picture.rgba.as_chunks::<4>().0.iter().any(|p| p[3] == 255 && p[0] > 60));
+
+        // Só vale como pasta de um jogo a que tem os pacotes dele.
+        let game = base.join("jogo/zone/all");
+        std::fs::create_dir_all(&game).unwrap();
+        assert!(!w.app.set_game(Game::BlackOps, &base.join("jogo")));
+        for i in 0..20 {
+            std::fs::write(game.join(format!("{i}.ff")), b"").unwrap();
+        }
+        assert!(w.app.set_game(Game::BlackOps, &game) && w.app.cfg.games[&Game::BlackOps] == base.join("jogo"));
+        games::set(Game::BlackOps, None);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn verifica_os_scripts_de_um_mod() {
+        let base = std::env::temp_dir().join(format!("codrar-verifica-{}", std::process::id()));
+        let _alone = alone(&base);
+        let folder = base.join("mods/meu");
+        let place = folder.join("scripts/zm");
+        std::fs::create_dir_all(&place).unwrap();
+        let ff = folder.join("mod.ff");
+        project::create_blank(&ff, Game::BlackOps2).unwrap();
+        std::fs::write(place.join("a.gsc"), "init()\n{\n\tx = 1;\n\tnao_existe_mesmo( x );\n}\n").unwrap();
+        std::fs::write(place.join("b.gsc"), "init()\n{\n\tx = ;\n}\n").unwrap();
+        let mut w = window(None);
+        w.app.cfg.edit_mode = true;
+        w.app.open(ff.clone());
+        w.settle();
+        w.app.verify_scripts();
+        w.settle();
+        assert!(w.shows("Scripts de mod.ff") && w.shows("Erros: 1") && w.shows("Avisos: 1") && w.shows("em 2 scripts de Black Ops II"), "{:?}", w.seen);
+
+        // Um clique abre o script solto na linha do erro. Depois de consertar, o erro some.
+        w.click("scripts/zm/b.gsc:3", PointerButton::Primary, 1);
+        assert!(w.text().path().ends_with("b.gsc") && w.shows("Lin 3, Col 1"), "{:?}", w.seen);
+        std::fs::write(place.join("b.gsc"), "init()\n{\n}\n").unwrap();
+        w.click("Verificar de novo", PointerButton::Primary, 1);
+        w.settle();
+        assert!(w.shows("Erros: 0") && w.shows("Avisos: 1") && w.shows("A função nao_existe_mesmo não existe no mod, no jogo nem entre as do Plutonium que o CODRAR conhece."), "{:?}", w.seen);
+        w.click("Fechar todas as abas", PointerButton::Primary, 1);
+        w.key(egui::Key::Escape, Modifiers::NONE);
+        assert!(w.app.panel.is_none());
+
+        // Sem pacote aberto, vale a pasta em que a pessoa está.
+        w.app.browse(place.clone());
+        w.settle();
+        std::fs::write(place.join("a.gsc"), "init()\n{\n}\n").unwrap();
+        w.app.verify_scripts();
+        w.settle();
+        assert!(w.shows("Scripts de zm") && w.shows("Nada aqui. Está tudo certo."), "{:?}", w.seen);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn vai_ate_a_funcao() {
+        let base = std::env::temp_dir().join(format!("codrar-funcao-{}", std::process::id()));
+        let _alone = alone(&base);
+        let place = base.join("mods/meu/scripts/zm");
+        std::fs::create_dir_all(&place).unwrap();
+        std::fs::create_dir_all(base.join("mods/meu/maps")).unwrap();
+        project::create_blank(&base.join("mods/meu/mod.ff"), Game::BlackOps2).unwrap();
+        std::fs::write(place.join("a.gsc"), "init()\n{\n\tmaps\\ajuda::dobro( 2 );\n\tgetent( 1, 2 );\n\tnada_disso();\n\tperto();\n}\n\nperto()\n{\n}\n").unwrap();
+        std::fs::write(base.join("mods/meu/maps/ajuda.gsc"), "// nota\n\ndobro( a )\n{\n\treturn a * 2;\n}\n").unwrap();
+        let mut w = window(None);
+        w.app.cfg.edit_mode = true;
+        let ask = |w: &mut Window, line: usize, column: usize| {
+            w.app.open_at(place.join("a.gsc"), None, (line, column), 0);
+            w.settle();
+            w.key(egui::Key::F12, Modifiers::NONE);
+        };
+        // Outro script do mod, numa pasta diferente.
+        ask(&mut w, 3, 16);
+        assert!(w.text().path().ends_with("maps/ajuda.gsc") && w.shows("Lin 3, Col 6") && w.text().chosen_text(&w.app.ctx).as_deref() == Some("dobro"), "{:?}", w.seen);
+        // O próprio texto.
+        ask(&mut w, 6, 3);
+        assert!(w.text().path().ends_with("a.gsc") && w.text().chosen_text(&w.app.ctx).as_deref() == Some("perto") && w.shows("Lin 9, Col 6"), "{:?}", w.seen);
+        // Do jogo, e que não existe.
+        ask(&mut w, 4, 3);
+        assert_eq!(w.app.status, "getent é uma função do próprio jogo. Valores que ela recebe: de 2 a 3.");
+        ask(&mut w, 5, 3);
+        assert_eq!(w.app.status, "nada_disso não foi achado no mod nem no jogo.");
+
+        // O botão, e um Ctrl+clique em cima do nome.
+        w.app.open_at(place.join("a.gsc"), None, (3, 16), 0);
+        w.settle();
+        w.click("Ir para a função", PointerButton::Primary, 1);
+        assert!(w.text().path().ends_with("maps/ajuda.gsc"), "{:?}", w.seen);
+        w.app.open_at(place.join("a.gsc"), None, (1, 1), 0);
+        w.settle();
+        let spot = w.at("\tmaps\\ajuda::dobro( 2 );\n");
+        w.sweep(spot, spot, Modifiers::COMMAND);
+        assert!(w.text().path().ends_with("maps/ajuda.gsc"), "{:?}", w.seen);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn modelo_de_outro_jogo_abre_a_janela_dele() {
+        let base = std::env::temp_dir().join(format!("codrar-cruzado-{}", std::process::id()));
+        let _alone = alone(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let blank = |name: &str, game| {
+            let p = base.join(name);
+            rustyrar_core::project::create_blank(&p, game).unwrap();
+            p
+        };
+        let (two, other, one) = (blank("mod.ff", Game::BlackOps2), blank("outro.ff", Game::BlackOps2), blank("waw.ff", Game::WorldAtWar));
+        let mut w = window(Some(two.clone()));
+        w.settle();
+        let ask = |w: &Window, from: &Path, items: &[&str]| w.app.crossing(from, &two, &items.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        // Só um modelo, e só entre jogos diferentes. O resto segue o caminho de sempre.
+        assert_eq!(ask(&w, &one, &["xmodel/a.json"]), Some(Ok("xmodel/a.json".into())));
+        assert!(matches!(ask(&w, &one, &["xmodel/a.json", "xmodel/b.json"]), Some(Err(_))));
+        assert!(matches!(ask(&w, &one, &["xmodel"]), Some(Err(_))));
+        assert_eq!(ask(&w, &one, &["image/a.iwi"]), None);
+        assert_eq!(ask(&w, &other, &["xmodel/a.json"]), None);
+        assert_eq!(ask(&w, &base.join("a.iwd"), &["xmodel/a.json"]), None);
+        // A lista de um .ff sem modelos diz isso, e a busca filtra pelos pedaços do nome.
+        w.app.model_file(one.clone(), None);
+        w.settle();
+        assert!(w.shows("Escolha o modelo") && w.shows("Este .ff não tem modelos inteiros."), "{:?}", w.seen);
+        let names = ["char_ger_body", "char_ger_head", "caixa"].map(String::from).to_vec();
+        w.app.dialog = Some(Dialog::Tool(Form::Choose(Box::new(crate::figure::Choose::new(one, Some("alvo".into()), names)))));
+        w.settle();
+        assert!(w.shows("3 modelos") && w.shows("O modelo de waw.ff que fica no lugar de alvo.") && w.shows("caixa"), "{:?}", w.seen);
+        w.click("Cancelar", PointerButton::Primary, 1);
+        w.settle();
+        assert!(w.app.dialog.is_none());
+    }
+
+    #[test]
+    fn cola_animacoes_e_tabelas_de_outro_jogo() {
+        use rustyrar_core::cod::anim::{Anim, Track};
+        let base = std::env::temp_dir().join(format!("codrar-vizinho-{}", std::process::id()));
+        let _alone = alone(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let turns = (0..=9).map(|f| (f, [0.0, 0.0, (f32::from(f) / 20.0).sin(), (f32::from(f) / 20.0).cos()])).collect();
+        let walk = Anim { last: 9, rate: 30.0, tracks: vec![Track { bone: "j_mainroot".into(), turns, steps: vec![] }], kind: 2, ..Default::default() };
+        let blank = |name: &str, game| {
+            let p = base.join(name);
+            rustyrar_core::project::create_blank(&p, game).unwrap();
+            p
+        };
+        let (from, to) = (blank("waw.ff", Game::WorldAtWar), blank("mod.ff", Game::BlackOps2));
+        for (rel, data) in [("xanim/anda", walk.to_raw(Game::WorldAtWar)), ("mp/tabela.csv", b"a,b\n1,2\n".to_vec())] {
+            let file = base.join("de").join(rel);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, data).unwrap();
+        }
+        let put = ChangeOptions { archive: from.clone(), inputs: vec![base.join("de/xanim"), base.join("de/mp")], ..Default::default() };
+        rustyrar_core::change_package(&put, &ProgressTracker::noop("teste"), &CancelToken::new()).unwrap();
+        let mut w = window(Some(from));
+        w.app.cfg.edit_mode = true;
+        w.app.cfg.warn_insert = false;
+        w.settle();
+        w.key(egui::Key::A, CTRL);
+        w.app.copy(false);
+        w.settle();
+        w.app.open(to.clone());
+        w.settle();
+        w.app.paste(None);
+        w.settle();
+        let mut names: Vec<String> = list_archive(&to, None).unwrap().entries.into_iter().filter(|e| !e.is_dir).map(|e| e.path).collect();
+        names.sort();
+        assert_eq!(names, ["stringtable/mp/tabela.csv", "xanim/anda"], "{}", w.app.status);
+        let got = rustyrar_core::read_entry(&to, "xanim/anda", None, 1 << 20).unwrap().0;
+        let (old, new) = (Anim::from_raw(&walk.to_raw(Game::BlackOps2), Game::BlackOps2).unwrap(), Anim::from_raw(&got, Game::BlackOps2).unwrap());
+        assert_eq!(old, new);
+    }
+
+    #[test]
+    fn poe_um_modelo_novo_no_pacote() {
+        let base = std::env::temp_dir().join(format!("codrar-figura-{}", std::process::id()));
+        let _alone = alone(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        // Um triângulo de 2 metros de altura.
+        let bin: Vec<u8> = [[0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 2.0, 0.0]].iter().flatten().flat_map(|v| v.to_le_bytes()).collect();
+        let mut json = concat!(
+            r#"{"asset":{"version":"2.0"},"nodes":[{"mesh":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"material":0}]}],"materials":[{"name":"Tinta"}],"#,
+            r#""bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}]}"#
+        ).as_bytes().to_vec();
+        json.resize(json.len().next_multiple_of(4), b' ');
+        let mut glb = b"glTF".to_vec();
+        glb.extend([2, 28 + json.len() + bin.len(), json.len()].iter().flat_map(|&n| (n as u32).to_le_bytes()));
+        glb.extend([&b"JSON"[..], &json, &(bin.len() as u32).to_le_bytes(), b"BIN\0", &bin].concat());
+        let file = base.join("Peça Nova.glb");
+        std::fs::write(&file, glb).unwrap();
+        let ff = base.join("mod.ff");
+        rustyrar_core::project::create_blank(&ff, Game::BlackOps2).unwrap();
+        let before = std::fs::read(&ff).unwrap();
+
+        // Um .glb que o pacote não tem abre a janela do modelo novo, com o nome e o tamanho prontos.
+        let mut w = window(Some(ff.clone()));
+        w.app.insert(vec![file.clone()], String::new());
+        w.settle();
+        assert!(w.shows("Modelo novo") && w.shows("No jogo: 2,00 m de altura, 0,00 × 1,00 m"), "{:?}", w.seen);
+        let shown = |w: &Window| w.seen.iter().any(|s| format!("{s:?}").contains("setmodel( \\\"peca_nova"));
+        assert!(shown(&w), "{:?}", w.seen);
+        // A colisão já vem marcada, e um clique a tira.
+        assert!(matches!(&w.app.dialog, Some(Dialog::Tool(Form::Model(f))) if f.new.solid));
+        w.click("Colisão automática", PointerButton::Primary, 1);
+        assert!(matches!(&w.app.dialog, Some(Dialog::Tool(Form::Model(f))) if !f.new.solid));
+
+        // Com o nome de um modelo que já existe, a mesma janela troca esse modelo.
+        assert_eq!(NewModel::materials(&file).unwrap(), ["Tinta"]);
+        let taken = |w: &mut Window, on: bool| {
+            let Some(Dialog::Tool(Form::Model(f))) = &mut w.app.dialog else { panic!("sem janela") };
+            f.pretend(on);
+            w.settle();
+        };
+        taken(&mut w, true);
+        assert!(w.shows("Trocar o modelo") && w.shows("Substituir") && w.shows("O modelo atual tem 1,00 m de altura.") && !w.shows("Adicionar"), "{:?}", w.seen);
+        assert!(w.shows("O modelo atual tem 3 ossos, e assim o novo não terá: as animações dele param."), "{:?}", w.seen);
+        w.click("Usar essa altura", PointerButton::Primary, 1);
+        assert!(w.shows("No jogo: 1,00 m de altura, 0,00 × 0,50 m"), "{:?}", w.seen);
+        taken(&mut w, false);
+        assert!(w.shows("Modelo novo") && !w.shows("Substituir"), "{:?}", w.seen);
+
+        // Sem um material que sirva nem a pasta do jogo, ele diz o que falta e não muda nada.
+        w.click("Adicionar", PointerButton::Primary, 1);
+        assert!(matches!(&w.app.dialog, Some(Dialog::Error(e)) if e.contains("material simples")), "{:?}", w.seen);
+        assert!(std::fs::read(&ff).unwrap() == before && pending::version(&ff).is_none());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn toca_e_muda_uma_animacao() {
+        use rustyrar_core::cod::anim::{Anim, Track};
+        let base = std::env::temp_dir().join(format!("codrar-animacao-{}", std::process::id()));
+        let _alone = alone(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let bone = Track { bone: "tag_origin".into(), turns: vec![(0, [0.0, 0.0, 0.0, 1.0]), (20, [0.0, 0.0, 0.6, 0.8])], steps: vec![] };
+        let anim = Anim { last: 20, rate: 30.0, tracks: vec![bone], notes: vec![("porta_abre".into(), 5)], kind: 1, ..Default::default() };
+        std::fs::write(base.join("abre"), anim.to_raw(Game::BlackOps2)).unwrap();
+        let ff = base.join("mod.ff");
+        rustyrar_core::project::create_blank(&ff, Game::BlackOps2).unwrap();
+        change_package(&ChangeOptions { archive: ff.clone(), placed: vec![(base.join("abre"), "xanim/abre".into())], exact: true, ..Default::default() }, &ProgressTracker::noop("teste"), &CancelToken::new()).unwrap();
+
+        // Sem um modelo com os ossos dela, a prévia conta o que a animação é.
+        let mut w = window(Some(ff.clone()));
+        w.click_row("xanim", PointerButton::Primary, 2);
+        w.click_row("abre", PointerButton::Primary, 1);
+        assert!(w.shows("20 quadros · 30 por segundo · 0,67 s · toca uma vez") && w.shows("1 osso · 1 aviso") && w.shows("Nenhum modelo deste pacote tem os ossos desta animação."), "{:?}", w.seen);
+
+        // Sem mudar nada não há o que gravar. Com outro nome, ela entra ao lado da antiga.
+        w.click("Mudar…", PointerButton::Primary, 1);
+        assert!(w.shows("Mudar a animação"), "{:?}", w.seen);
+        let form = |w: &mut Window, set: &dyn Fn(&mut crate::motion::Motion)| {
+            let Some(Dialog::Tool(Form::Motion(m))) = &mut w.app.dialog else { panic!("sem janela") };
+            set(m);
+            w.settle();
+        };
+        w.click("Substituir", PointerButton::Primary, 1);
+        assert!(w.shows("Mudar a animação") && pending::version(&ff).is_none());
+        form(&mut w, &|m| m.fill("abre", 60, "21 porta_abre"));
+        assert!(w.seen.iter().any(|s| s.0.contains("escreva o quadro, de 0 a 20")), "{:?}", w.seen);
+        form(&mut w, &|m| m.fill("abre_rapido", 60, "3 porta_abre\n20 porta_fecha"));
+        w.click("Criar", PointerButton::Primary, 1);
+        let read = |name: &str| rustyrar_core::scene::animation(&ff, name, None, None).unwrap().anim;
+        let new = read("xanim/abre_rapido");
+        assert_eq!((new.rate, new.last, new.notes), (60.0, 20, vec![("porta_abre".into(), 3), ("porta_fecha".into(), 20)]));
+        assert_eq!(read("xanim/abre").rate, 30.0);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn edita_uma_arma_em_campos() {
+        let base = std::env::temp_dir().join(format!("codrar-arma-{}", std::process::id()));
+        let _alone = alone(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let file = base.join("arma.txt");
+        let old = "WEAPONFILE\\displayName\\ARMA\\fireType\\Full Auto\\barrelType\\Single\\damage\\20\\fireTime\\0.1\\silenced\\0\\outro\\valor";
+        std::fs::write(&file, old).unwrap();
+        let mut w = window(None);
+        w.app.cfg.edit_mode = true;
+        w.app.open_text(file.clone(), None);
+        w.settle();
+        assert!(w.shows("Principais") && w.shows("Todos: 7") && w.shows("Dano de perto") && w.shows("600 tiros por minuto") && !w.shows("outro") && !w.shows("Recuo"), "{:?}", w.seen);
+
+        // Um número, escrito no lugar.
+        w.click("20", PointerButton::Primary, 2);
+        w.write("150");
+        assert!(w.text().text == old.replace("\\20\\", "\\150\\") && w.shows("Mudados: 1") && w.shows("era 20"), "{} {:?}", w.text().text, w.seen);
+        w.key(egui::Key::Z, Modifiers::COMMAND);
+        assert!(w.text().text == old && w.shows("Mudados: 0"));
+        w.key(egui::Key::Y, Modifiers::COMMAND);
+        assert!(w.text().text.contains("damage\\150"));
+
+        // Uma opção da lista, e um campo de sim ou não. O Ctrl+Z depois do clique também vale.
+        w.click("Full Auto", PointerButton::Primary, 1);
+        w.click("3-Round Burst", PointerButton::Primary, 1);
+        w.click("Todos: 7", PointerButton::Primary, 1);
+        w.click("Não", PointerButton::Primary, 1);
+        assert!(w.text().text.contains("fireType\\3-Round Burst\\") && w.text().text.contains("silenced\\1\\") && w.shows("Mudados: 3"), "{}", w.text().text);
+        w.key(egui::Key::Z, Modifiers::COMMAND);
+        assert!(w.text().text.contains("silenced\\0\\") && w.text().text.contains("3-Round Burst"));
+        w.key(egui::Key::S, Modifiers::COMMAND);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), old.replace("\\20\\", "\\150\\").replace("Full Auto", "3-Round Burst"));
+
+        // O filtro, e a volta para o texto.
+        let filter = w.at("Todos: 7") + egui::vec2(150.0, 0.0);
+        w.sweep(filter, filter, Modifiers::NONE);
+        w.write("silenc");
+        assert!(w.shows("silenced") && !w.shows("outro"), "{:?}", w.seen);
+        w.click("Campos", PointerButton::Primary, 1);
+        assert!(!w.app.cfg.fields && !w.shows("Principais") && w.shows("Lin 1, Col 1"), "{:?}", w.seen);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn edita_uma_tabela_em_grade() {
+        let base = std::env::temp_dir().join(format!("codrar-grade-{}", std::process::id()));
+        let _alone = alone(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let file = base.join("armas.csv");
+        std::fs::write(&file, "nome,preço\r\nm1911,50\r\n\"ray, gun\",950\r\n").unwrap();
+        let mut w = window(None);
+        w.app.cfg.edit_mode = true;
+        w.app.browse(base.clone());
+        w.settle();
+        w.click_row("armas.csv", PointerButton::Primary, 2);
+        assert!(w.shows("ray, gun") && w.shows("Linha 0, coluna 0") && !w.shows("Lin 1, Col 1"), "{:?}", w.seen);
+
+        // As setas andam, escrever troca o conteúdo, Enter desce e Tab vai para o lado.
+        let none = Modifiers::NONE;
+        w.key(egui::Key::ArrowDown, none);
+        w.write("colt");
+        w.key(egui::Key::Enter, none);
+        assert!(w.text().grid.place() == (2, 0) && w.text().text == "nome,preço\ncolt,50\n\"ray, gun\",950\n", "{:?} {}", w.text().grid.place(), w.text().text);
+        w.key(egui::Key::F2, none);
+        w.write("!");
+        w.key(egui::Key::Tab, none);
+        assert!(w.text().grid.place() == (2, 1) && w.text().text.contains("\"ray, gun!\",950"), "{:?} {}", w.text().grid.place(), w.text().text);
+        w.key(egui::Key::Delete, none);
+        assert!(w.text().text.ends_with("\"ray, gun!\",\n"), "{}", w.text().text);
+        w.key(egui::Key::Enter, none);
+        w.write("7");
+        w.key(egui::Key::Escape, none);
+        w.key(egui::Key::Z, Modifiers::COMMAND);
+        assert!(w.text().text.ends_with("950\n"), "{}", w.text().text);
+
+        // Os botões de linha, e o que a lista faria com Delete não acontece aqui.
+        w.click("Duplicar linha", PointerButton::Primary, 1);
+        w.click("+ Linha", PointerButton::Primary, 1);
+        assert_eq!(w.text().text, "nome,preço\ncolt,50\n\"ray, gun!\",950\n,\n\"ray, gun!\",950\n");
+        w.click("colt", PointerButton::Primary, 1);
+        w.click("Apagar linha", PointerButton::Primary, 1);
+        assert!(file.is_file() && w.app.dialog.is_none());
+        w.key(egui::Key::S, Modifiers::COMMAND);
+        assert_eq!(std::fs::read(&file).unwrap(), "nome,preço\r\n\"ray, gun!\",950\r\n,\r\n\"ray, gun!\",950\r\n".as_bytes());
+
+        // Ctrl+F mostra o texto, e a caixa Grade volta e fica lembrada.
+        w.key(egui::Key::F, Modifiers::COMMAND);
+        assert!(w.shows("Lin 1, Col 1"), "{:?}", w.seen);
+        w.key(egui::Key::Escape, none);
+        assert!(!w.shows("Lin 1, Col 1"), "{:?}", w.seen);
+        w.click("Grade", PointerButton::Primary, 1);
+        assert!(w.shows(&format!("Lin {}, Col 1", w.text().grid.place().0 + 1)) && !w.app.cfg.grid, "{:?} {:?}", w.text().grid.place(), w.seen);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn procura_no_jogo_inteiro_e_traz_o_item() {
+        let base = std::env::temp_dir().join(format!("codrar-jogo-{}", std::process::id()));
+        let _alone = alone(&base);
+        let zone = base.join("jogo/zone/english");
+        std::fs::create_dir_all(&zone).unwrap();
+        let change = |o: ChangeOptions| change_package(&o, &ProgressTracker::noop("teste"), &CancelToken::new()).unwrap();
+        let (full, mine) = (zone.join("mapa.ff"), base.join("mod.ff"));
+        for f in [&zone.join("a0.ff"), &full, &mine] {
+            project::create_blank(f, Game::WorldAtWar).unwrap();
+        }
+        for i in 1..20 {
+            std::fs::copy(zone.join("a0.ff"), zone.join(format!("a{i}.ff"))).unwrap();
+        }
+        std::fs::write(base.join("receita.cfg"), "set bolo 1\n").unwrap();
+        change(ChangeOptions { archive: full.clone(), inputs: vec![base.join("receita.cfg")], ..Default::default() });
+
+        let mut w = window(Some(mine.clone()));
+        w.app.cfg.edit_mode = true;
+        w.key(egui::Key::G, Modifiers::COMMAND | Modifiers::SHIFT);
+        assert!(w.shows("Escolher a pasta do jogo…"), "{:?}", w.seen);
+        // Com a pasta escolhida, o índice é lido na hora.
+        w.app.game_chosen(Game::WorldAtWar, &base.join("jogo"));
+        w.settle();
+        assert!(w.shows("1 item em 21 pacotes. Escreva parte do nome para procurar."), "{:?}", w.seen);
+        w.write("receita");
+        w.click("rawfile/receita.cfg", PointerButton::Primary, 1);
+        assert!(w.shows("receita.cfg · mapa.ff") && w.app.view.as_ref().unwrap().request.0 == full, "{:?}", w.seen);
+        w.app.cfg.warn_insert = true;
+        w.click("Trazer para mod.ff", PointerButton::Primary, 1);
+        w.click_front("OK");
+        assert!(w.app.status.starts_with("Trazidos: 1."), "{}", w.app.status);
+        let names = |p: &Path| list_archive(p, None).unwrap().entries.into_iter().map(|e| e.path).collect::<Vec<_>>();
+        assert_eq!(names(&mine), ["rawfile/receita.cfg"]);
+        assert!(matches!(w.app.panel, Some(Panel::Shelf(_))), "a busca fechou");
+        w.app.undo(false);
+        w.settle();
+        assert!(names(&mine).is_empty());
+
+        // Dois cliques abrem o pacote do jogo no item, e ele não recebe nada.
+        w.click("rawfile/receita.cfg", PointerButton::Primary, 2);
+        assert!(w.app.panel.is_none() && w.app.doc.as_ref().unwrap().path == full && w.dir() == "rawfile" && w.shows("receita.cfg"), "{:?}", w.seen);
+        // Copiar dele e colar no mod passa o item direto de um .ff para o outro.
+        w.click_row("receita.cfg", PointerButton::Primary, 1);
+        w.app.copy(false);
+        w.settle();
+        w.app.open(mine.clone());
+        w.settle();
+        w.app.cfg.warn_insert = false;
+        w.app.paste(None);
+        w.settle();
+        assert!(w.app.status.starts_with("Adicionados: 1.") && names(&mine) == ["rawfile/receita.cfg"], "{}", w.app.status);
+
+        // A conferência mostra que o jogo já tem esse item, e quem está só na lista de sem uso.
+        w.app.open_checkup();
+        w.settle();
+        assert!(w.shows("Conferência de mod.ff") && w.shows("Só citados: 0") && w.shows("Texturas com problema: 0"), "{:?}", w.seen);
+        assert!(w.seen.iter().any(|s| s.0.starts_with("Iguais em nome aos do jogo: 1 (")), "{:?}", w.seen);
+        w.click("rawfile/receita.cfg", PointerButton::Primary, 1);
+        assert!(w.shows("No jogo, está em: mapa.ff") && w.shows("Nenhum item do pacote usa este."), "{:?}", w.seen);
+        w.click_row("rawfile/receita.cfg", PointerButton::Primary, 2);
+        assert!(w.app.panel.is_none() && w.dir() == "rawfile" && w.chosen() == ["receita.cfg"]);
+        w.app.undo(false);
+        w.settle();
+        w.app.open(full.clone());
+        w.settle();
+        w.app.open_shelf();
+        w.settle();
+        w.app.show_shelf("receita");
+        w.settle();
+        assert!(w.shows("Trazer para o mod"));
+        w.click("Trazer para o mod", PointerButton::Primary, 1);
+        assert!(w.app.dialog.is_none());
+        games::set(Game::WorldAtWar, None);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn cria_renomeia_busca_e_compara_pacotes() {
+        let base = std::env::temp_dir().join(format!("codrar-ferramentas-{}", std::process::id()));
+        let _alone = alone(&base);
+        let script = "main()\n{\n    level.Teste = 1;\n    level.teste = level.teste + 1;\n}\n";
+        for (f, text) in [("a/maps/um.gsc", script), ("a/maps/dois.gsc", "init()\n{\n}\n"), ("a/info/lista.txt", "um teste\n")] {
+            std::fs::create_dir_all(base.join(f).parent().unwrap()).unwrap();
+            std::fs::write(base.join(f), text).unwrap();
+        }
+        use PointerButton::{Primary, Secondary};
+        let mut w = window(None);
+        w.app.cfg.edit_mode = false;
+        w.app.browse(base.clone());
+        w.settle();
+
+        // Criar um .ff vazio, que abre com o modo de edição ligado.
+        w.key(egui::Key::N, CTRL);
+        assert!(w.shows("Novo pacote") && w.shows("Criar"), "{:?}", w.seen);
+        w.click("Criar", Primary, 1);
+        let ff = base.join("mod.ff");
+        assert!(ff.is_file() && w.app.cfg.edit_mode && w.app.doc.as_ref().unwrap().path == ff && w.app.status.starts_with("Pacote criado: mod.ff"), "{}", w.app.status);
+        w.key(egui::Key::N, CTRL);
+        assert!(w.shows("Já existe um arquivo com este nome nesta pasta."));
+        w.click("Criar", Primary, 1);
+        assert!(w.app.dialog.is_some());
+        w.click("Cancelar", Primary, 1);
+
+        w.drop_files(&[&base.join("a/maps"), &base.join("a/info")]);
+        assert!(w.app.status.starts_with("Adicionados: 3."), "{} {:?}", w.app.status, w.app.dialog.is_some());
+        // Um .ff que já não tinha assinatura não repete os avisos sobre ela.
+        assert!(w.app.dialog.is_none());
+        let first = std::fs::read(&ff).unwrap();
+        w.app.apply();
+        w.settle();
+        assert!(first != std::fs::read(&ff).unwrap() && pending::packages().is_empty());
+        std::fs::copy(&ff, base.join("mod_antigo.zip.bak")).unwrap();
+
+        // F2 muda o nome de um item, desfazer volta, e a aba do editor acompanha.
+        let find = |w: &Window, end: &str| w.app.doc.as_ref().unwrap().listing.entries.iter().find(|e| e.path.ends_with(end)).map(|e| e.path.clone());
+        let old = find(&w, "maps/dois.gsc").unwrap();
+        w.app.open_text(ff.clone(), Some(old.clone()));
+        w.settle();
+        w.app.go(old.rsplit_once('/').unwrap().0.to_owned(), Some(&old));
+        w.settle();
+        w.click_row("dois.gsc", Primary, 1);
+        w.key(egui::Key::F2, Modifiers::NONE);
+        assert!(w.shows("Mudar o nome"), "{:?}", w.seen);
+        w.write("um");
+        assert!(w.shows("Já existe um item com este nome aqui."), "{:?}", w.seen);
+        for _ in 0..2 {
+            w.key(egui::Key::Backspace, Modifiers::NONE);
+        }
+        w.write("tres");
+        w.click("Mudar", Primary, 1);
+        assert!(find(&w, "maps/tres.gsc").is_some() && find(&w, "maps/dois.gsc").is_none() && w.app.status.starts_with("Nome novo: tres.gsc."), "{}", w.app.status);
+        assert_eq!((w.text().name().as_str(), w.chosen()), ("tres.gsc", vec!["tres.gsc"]));
+        assert!(matches!(&w.app.dialog, Some(Dialog::Notes { notes, .. }) if notes.len() == 1 && notes[0].contains("nome antigo")));
+        w.click("Fechar", Primary, 1);
+        w.app.undo(false);
+        w.settle();
+        assert!(find(&w, "maps/dois.gsc").is_some() && w.app.tabs.all.is_empty(), "{}", w.app.status);
+
+        // A busca nos textos abre o editor no lugar certo.
+        w.key(egui::Key::F, CTRL_SHIFT);
+        w.write("TESTE");
+        w.key(egui::Key::Enter, Modifiers::NONE);
+        assert!(w.seen.iter().any(|s| s.0.ends_with("maps/um.gsc:3")) && w.seen.iter().any(|s| s.0.ends_with("lista.txt:1")), "{:?}", w.seen);
+        let hit = w.seen.iter().find(|s| s.0.ends_with("maps/um.gsc:4")).unwrap().0.clone();
+        w.click(&hit, Primary, 1);
+        assert_eq!((w.text().name().as_str(), w.text().chosen_text(&w.app.ctx).as_deref()), ("um.gsc", Some("teste")));
+        w.click(&w.seen.iter().find(|s| s.0.ends_with("maps/um.gsc:3")).unwrap().0.clone(), Primary, 1);
+        assert_eq!(w.text().chosen_text(&w.app.ctx).as_deref(), Some("teste"));
+        assert_eq!(w.text().chosen(&w.app.ctx).map(|c| w.text().text[..c.0].lines().count()), Some(3));
+
+        // Localizar e substituir no editor.
+        w.key(egui::Key::F, CTRL);
+        assert!(w.shows("1 de 3"), "{:?}", w.seen);
+        w.key(egui::Key::F3, Modifiers::NONE);
+        assert!(w.shows("2 de 3"));
+        w.key(egui::Key::Enter, Modifiers::SHIFT);
+        assert!(w.shows("1 de 3"));
+        w.write("TESTE");
+        assert!(w.shows("1 de 3"), "{:?}", w.seen);
+        w.click("Diferenciar maiúsculas", Primary, 1);
+        assert!(w.shows("Nada") && !w.shows("1 de 3"));
+        w.click("Diferenciar maiúsculas", Primary, 1);
+        w.click("Substituir…", Primary, 1);
+        let before = w.text().text.clone();
+        w.click("Substituir", Primary, 1);
+        assert!(w.shows("1 de 2") && w.text().text.contains("level. = 1;"), "{} {:?}", w.text().text, w.seen);
+        w.click("Substituir todas", Primary, 1);
+        assert!(w.shows("Trocadas: 2") && !w.text().text.contains("teste"), "{}", w.text().text);
+        w.key(egui::Key::H, CTRL);
+        w.key(egui::Key::Escape, Modifiers::NONE);
+        assert!(!w.shows("Substituir todas") && w.text().focused(&w.app.ctx));
+        w.key(egui::Key::Z, CTRL);
+        assert!(w.text().text.contains("teste") && w.text().text != before);
+        w.key(egui::Key::Z, CTRL);
+        assert_eq!(w.text().text, before);
+        w.click("Fechar todas as abas", Primary, 1);
+        w.key(egui::Key::Escape, Modifiers::NONE);
+        assert!(w.app.panel.is_none());
+
+        // Comparar com uma cópia em que um script mudou, um saiu e outro entrou.
+        let other = base.join("outro/mod.ff");
+        std::fs::create_dir_all(base.join("outro")).unwrap();
+        std::fs::copy(&ff, &other).unwrap();
+        std::fs::write(base.join("a/maps/um.gsc"), script.replace("= 1;", "= 2;")).unwrap();
+        std::fs::write(base.join("a/maps/novo.gsc"), "x()\n{\n}\n").unwrap();
+        let folder = old.rsplit_once('/').unwrap().0.to_owned();
+        let change = ChangeOptions { archive: other.clone(), inputs: vec![base.join("a/maps/um.gsc"), base.join("a/maps/novo.gsc")], folder, remove: vec![old.clone()], existing: Existing::Replace, ..Default::default() };
+        change_package(&change, &ProgressTracker::noop("teste"), &CancelToken::new()).unwrap();
+        w.app.compare_with(other.clone());
+        w.settle();
+        let mine = format!("{}\\mod.ff", base.file_name().unwrap().to_string_lossy());
+        assert!(w.shows(&format!("{mine} e outro\\mod.ff")) && w.shows("Diferenças: 3") && w.shows("Mudaram: 1") && w.shows(&format!("Só em {mine}: 1")) && w.shows("Só em outro\\mod.ff: 1"), "{:?}", w.seen);
+        w.click(&old.replace("dois", "um"), Primary, 1);
+        assert!(w.shows("Ver o de outro\\mod.ff") && w.app.view.is_some());
+        w.click("Ver o de outro\\mod.ff", Primary, 1);
+        assert!(matches!(&w.app.view.as_ref().unwrap().reply.as_ref().unwrap().content, Content::Script(_) | Content::Text { .. }));
+        w.click("Voltar à lista", Primary, 1);
+        assert!(w.app.panel.is_none());
+
+        // O pacote muda de nome no disco, e continua aberto.
+        std::fs::write(base.join("outro.ff"), "x").unwrap();
+        w.click("Ferramentas ⏷", Primary, 1);
+        w.click_menu("Renomear pacote…");
+        w.write("outro");
+        assert!(w.shows("Já existe um arquivo chamado outro.ff."), "{:?}", w.seen);
+        w.write("_nome");
+        w.click("Mudar", Primary, 1);
+        assert!(!ff.exists() && w.app.doc.as_ref().unwrap().path == base.join("outro_nome.ff") && w.app.status.starts_with("Nome novo: outro_nome.ff."), "{}", w.app.status);
+        assert!(w.app.history.next(false).is_none());
+
+        // Numa pasta do disco, F2 muda o nome do arquivo, e desfazer volta.
+        w.app.browse(base.join("a/info"));
+        w.settle();
+        w.click_row("lista.txt", Secondary, 1);
+        w.click_menu("Renomear…");
+        w.write("nova");
+        w.key(egui::Key::Enter, Modifiers::NONE);
+        assert!(base.join("a/info/nova.txt").is_file() && w.chosen() == ["nova.txt"], "{}", w.app.status);
+        w.key(egui::Key::Z, CTRL);
+        assert!(base.join("a/info/lista.txt").is_file() && !base.join("a/info/nova.txt").exists());
+
+        // Uma pasta que muda de nome leva junto a aba do arquivo que está dentro dela, com o que falta salvar.
+        w.app.open_text(base.join("a/info/lista.txt"), None);
+        w.settle();
+        w.write("novo ");
+        w.app.browse(base.join("a"));
+        w.settle();
+        w.click_row("info", Primary, 1);
+        w.key(egui::Key::F2, Modifiers::NONE);
+        w.write("dados");
+        w.key(egui::Key::Enter, Modifiers::NONE);
+        assert!(base.join("a/dados/lista.txt").is_file(), "{}", w.app.status);
+        assert!(w.text().file == base.join("a/dados/lista.txt") && w.text().changed() && w.text().text.contains("novo "));
+        drop(w);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn monta_um_projeto_e_muda_os_sons() {
+        let base = std::env::temp_dir().join(format!("codrar-projeto-{}", std::process::id()));
+        let _alone = alone(&base);
+        let dir = base.join("projeto");
+        std::fs::create_dir_all(dir.join("maps")).unwrap();
+        std::fs::write(dir.join("maps/um.gsc"), "main()\n{\n}\n").unwrap();
+        wav(&dir.join("sound/Aviso Novo.wav"), 1);
+        wav(&base.join("audios/musica.wav"), 11);
+        wav(&base.join("audios/porta.wav"), 1);
+        use PointerButton::Primary;
+        let mut w = window(None);
+
+        // O projeto vira os pacotes, e as escolhas ficam guardadas na pasta dele.
+        w.app.open_project(Some(dir.clone()));
+        w.settle();
+        assert!(w.shows("Na pasta: 1 .gsc, 1 .wav") && w.shows("Sons novos: 1"), "{:?}", w.seen);
+        w.click("Escolher como tocam…", Primary, 1);
+        assert!(w.shows("Som novo") && w.shows("ent playsound( \"aviso_novo\" );"), "{:?}", w.seen);
+        w.click("Guardar", Primary, 1);
+        w.settle();
+        w.click("Montar", Primary, 1);
+        let done = dir.join("_pronto");
+        assert!(w.app.dialog.is_none() || matches!(w.app.dialog, Some(Dialog::Notes { .. })), "{}", w.app.status);
+        w.app.dialog = None;
+        w.settle();
+        assert!(done.join("mod.ff").is_file() && done.join("mod_codrar.all.sabl").is_file() && w.app.folder == done && w.app.status.starts_with("Pronto: mod.ff, mod_codrar.all.sabl."), "{}", w.app.status);
+        assert_eq!(project::Project::load(&dir).unwrap().sounds["sound/Aviso Novo.wav"].name, "aviso_novo");
+
+        // Áudios soltos num .ff viram sons novos, com as escolhas da pessoa.
+        w.app.open(done.join("mod.ff"));
+        w.settle();
+        std::fs::write(base.join("dois.gsc"), "init()\n{\n}\n").unwrap();
+        w.drop_files(&[&base.join("dois.gsc"), &base.join("audios")]);
+        // O script entra primeiro, e os áudios esperam a escolha da pessoa.
+        assert!(w.app.doc.as_ref().unwrap().listing.entries.iter().any(|e| e.path.ends_with("dois.gsc")));
+        assert!(w.shows("2 sons novos") && w.shows("musica") && w.shows("porta") && w.shows("Usar as escolhas do primeiro em todos"), "{:?}", w.seen);
+        w.click("Adicionar", Primary, 1);
+        assert!(w.app.status.starts_with("Sons novos: 2."), "{}", w.app.status);
+        w.app.dialog = None;
+        w.settle();
+        assert!(!done.join("mod_codrar.all.sabs").exists());
+
+        // A lista de sons mostra os três, e muda o volume e a repetição de um deles.
+        w.app.open_sounds();
+        w.settle();
+        assert!(["aviso_novo", "musica", "porta"].iter().all(|n| w.shows(n)) && w.shows("3 de 3 sons"), "{:?}", w.seen);
+        w.click("porta", Primary, 1);
+        w.click("Repetir", Primary, 1);
+        w.click("Guardar mudanças", Primary, 1);
+        w.app.dialog = None;
+        w.settle();
+        let now = sounds::list(&done.join("mod.ff")).unwrap();
+        let looping: Vec<(&str, bool)> = now.iter().map(|s| (s.name.as_str(), s.looping)).collect();
+        assert_eq!(looping, [("aviso_novo", false), ("musica", false), ("porta", true)]);
+        assert!(w.app.panel.is_some() && w.app.status.starts_with("Sons mudados: 1."), "{}", w.app.status);
+        w.app.undo(false);
+        w.settle();
+        assert!(sounds::list(&done.join("mod.ff")).unwrap().iter().all(|s| !s.looping));
+        w.app.undo(true);
+        w.settle();
+        w.app.apply();
+        w.settle();
+        w.app.dialog = None;
+        assert!(pending::packages().is_empty() && done.join("mod_codrar.all.sabs").is_file(), "{}", w.app.status);
+
+        // No banco, cada som aparece com o nome dele.
+        let bank = list_archive(&done.join("mod_codrar.all.sabl"), None).unwrap();
+        let names: Vec<&str> = bank.entries.iter().map(|e| e.path.as_str()).collect();
+        assert!(names.len() == 2 && names.iter().all(|n| n.contains("codrar/")), "{names:?}");
+        drop(w);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn muda_o_volume_e_recebe_arquivos_soltos() {
+        let base = std::env::temp_dir().join(format!("codrar-volume-{}", std::process::id()));
+        let _alone = alone(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        for f in ["musica.wav", "outra.wav"] {
+            wav(&base.join(f), 1);
+        }
+        use PointerButton::Primary;
+        let ff = base.join("mod.ff");
+        project::create_blank(&ff, Game::BlackOps2).unwrap();
+        let mut w = window(Some(ff.clone()));
+        w.app.cfg.edit_mode = false;
+
+        // Com o modo de edição desligado, a pessoa escolhe, e ele liga sozinho.
+        w.drop_files(&[&base.join("musica.wav")]);
+        assert!(w.shows("O que fazer com musica.wav?") && w.shows("Só abrir"), "{:?}", w.seen);
+        w.click("Colocar em mod.ff", Primary, 1);
+        assert!(w.app.cfg.edit_mode && w.shows("Som novo"), "{:?}", w.seen);
+        w.click("Mais alto", Primary, 1);
+        w.click("Adicionar", Primary, 1);
+        w.app.dialog = None;
+        w.settle();
+        assert!((sounds::list(&ff).unwrap()[0].volume[0] - 0.75).abs() < 0.001);
+        // Na lista de sons, os botões vão além de 100%.
+        w.app.open_sounds();
+        w.settle();
+        w.click("musica", Primary, 1);
+        for _ in 0..4 {
+            w.click("Mais alto", Primary, 1);
+        }
+        assert!(w.shows("Acima de 100%, o próprio áudio é amplificado."), "{:?}", w.seen);
+        w.click("Guardar mudanças", Primary, 1);
+        assert!(matches!(&w.app.dialog, Some(Dialog::Notes { .. })), "{}", w.app.status);
+        w.app.dialog = None;
+        w.settle();
+        assert!((sounds::list(&ff).unwrap()[0].volume[0] - 1.0).abs() < 0.001);
+        w.app.apply();
+        w.settle();
+        w.app.dialog = None;
+
+        // No arquivo de som, o botão muda o próprio áudio.
+        let bank = base.join("mod_codrar.all.sabl");
+        w.app.open(bank.clone());
+        w.settle();
+        let item = w.app.doc.as_ref().unwrap().listing.entries[0].path.clone();
+        let peak = || i32::from(cod::audio::decode(&read_entry(&bank, &item, None, 1 << 30).unwrap().0).unwrap().into_pcm().unwrap().samples.iter().map(|s| s.unsigned_abs()).max().unwrap());
+        let first = peak();
+        assert!((first - 18000).abs() < 200, "{first}");
+        w.app.go(item.rsplit_once('/').unwrap().0.to_owned(), Some(&item));
+        w.settle();
+        assert!(w.shows("Volume no jogo") && w.shows("Guardar volume"), "{:?}", w.seen);
+        w.click("Guardar volume", Primary, 1);
+        assert!(peak() == first);
+        for _ in 0..2 {
+            w.click("Mais baixo", Primary, 1);
+        }
+        w.click("Guardar volume", Primary, 1);
+        assert!((peak() - first / 2).abs() < 100 && w.app.status.starts_with("Sons mudados: 1."), "{} {}", peak(), w.app.status);
+        assert!(w.app.selected.contains(&item) && w.app.view.as_ref().unwrap().gain == 1.0);
+        w.key(egui::Key::Z, CTRL);
+        assert_eq!(peak(), first);
+
+        // Um áudio com outro nome troca o som escolhido. Sem som escolhido, a janela explica.
+        w.app.go(item.rsplit_once('/').unwrap().0.to_owned(), Some(&item));
+        w.settle();
+        w.drop_files(&[&base.join("outra.wav")]);
+        let name = item.rsplit('/').next().unwrap();
+        assert!(w.shows(&format!("Trocar {name}")) && !w.shows("Colocar em mod_codrar.all.sabl"), "{:?}", w.seen);
+        w.click(&format!("Trocar {name}"), Primary, 1);
+        assert!((peak() - 9000).abs() < 100, "{} {}", peak(), w.app.status);
+        w.app.dialog = None;
+        w.app.selected.clear();
+        w.drop_files(&[&base.join("outra.wav")]);
+        assert!(w.seen.iter().any(|s| s.0.starts_with("Para trocar um som deste pacote")), "{:?}", w.seen);
+        w.click("Cancelar", Primary, 1);
+        drop(w);
+        pending::packages().iter().for_each(|p| pending::set(p, None));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn carrega_uma_pasta_inteira() {
+        let base = std::env::temp_dir().join(format!("codrar-pasta-{}", std::process::id()));
+        let _alone = alone(&base);
+        let dir = base.join("meu mod");
+        std::fs::create_dir_all(dir.join("dentro")).unwrap();
+        wav(&dir.join("dentro/porta.wav"), 1);
+        std::fs::write(dir.join("notas.txt"), "oi").unwrap();
+        std::fs::write(base.join("receita.cfg"), "bolo").unwrap();
+        for f in ["um.ff", "dentro/dois.ff"] {
+            project::create_blank(&dir.join(f), Game::WorldAtWar).unwrap();
+        }
+        let (t, c) = (ProgressTracker::noop("teste"), CancelToken::new());
+        change_package(&ChangeOptions { archive: dir.join("dentro/dois.ff"), inputs: vec![base.join("receita.cfg")], folder: "rawfile".into(), ..Default::default() }, &t, &c).unwrap();
+        use PointerButton::Primary;
+        let mut w = window(None);
+
+        // Enquanto a pasta está sobre a janela, ela avisa o que vai acontecer.
+        let hovered_files = vec![egui::HoveredFile::default()];
+        let ctx = w.app.ctx.clone();
+        let _ = ctx.run_ui(egui::RawInput { hovered_files, ..Default::default() }, |ui| w.app.draw(ui));
+        // A pasta solta na janela aparece como está no disco: a lista de sempre e, ao lado, a árvore.
+        w.drop_files(&[&dir]);
+        assert!(w.app.panel.is_none() && w.app.doc.is_none() && w.app.folder == dir && w.names() == ["dentro", "notas.txt", "um.ff"], "{:?}", w.names());
+        let side = |w: &mut Window, name: &str, times: usize| {
+            w.seen.retain(|s| s.0 != name || s.1.x < 260.0 && s.1.y < 330.0);
+            w.click(name, Primary, times);
+        };
+        assert!(w.shows("PASTA CARREGADA") && !w.shows("dois.ff") && w.shows("Fechar meu mod") && w.shows("NA PASTA INTEIRA"), "{:?}", w.seen);
+        // A seta só mostra o que há dentro, e a lista não muda.
+        side(&mut w, "Mostrar dentro", 1);
+        assert!(w.shows("dois.ff") && !w.shows("rawfile") && w.app.folder == dir, "{:?}", w.seen);
+        side(&mut w, "Mostrar dois.ff", 1);
+        assert!(w.shows("rawfile") && w.app.doc.is_none(), "{:?}", w.seen);
+        // Uma pasta de dentro do pacote abre o pacote nela.
+        side(&mut w, "rawfile", 1);
+        assert!(w.app.doc.as_ref().unwrap().path == dir.join("dentro/dois.ff") && w.dir() == "rawfile" && w.names() == ["receita.cfg"], "{:?}", w.seen);
+        side(&mut w, "dois.ff", 1);
+        assert!(w.dir().is_empty() && w.names() == ["rawfile"], "{:?}", w.names());
+        side(&mut w, "dentro", 1);
+        assert!(w.app.doc.is_none() && w.names() == ["dois.ff", "porta.wav"], "{:?}", w.names());
+        side(&mut w, "Fechar dentro", 1);
+        assert!(!w.shows("rawfile"), "{:?}", w.seen);
+        // Andando pela lista, a árvore vai junto.
+        w.click_row("dois.ff", Primary, 2);
+        w.click_row("rawfile", Primary, 2);
+        assert!(w.dir() == "rawfile" && w.shows("Fechar dois.ff"), "{:?}", w.seen);
+
+        // Os tipos mostram a pasta inteira, separada por pacote.
+        side(&mut w, "meu mod", 1);
+        assert!(w.app.doc.is_none() && w.app.folder == dir);
+        w.click("Áudio", Primary, 1);
+        assert!(w.shows("Procurar em meu mod") && w.shows("Arquivos soltos") && w.shows("dentro/porta.wav") && !w.shows("notas.txt"), "{:?}", w.seen);
+        w.click("dentro/porta.wav", Primary, 1);
+        assert!(w.app.sound().is_some() && w.shows("Volume no jogo"));
+        w.click("Todos", Primary, 1);
+        assert!(w.app.panel.is_none() && w.names() == ["dentro", "notas.txt", "um.ff"]);
+        w.click("Procurar na pasta inteira", Primary, 1);
+        assert!(w.shows("Procurar em meu mod") && !w.shows("rawfile/receita.cfg"), "{:?}", w.seen);
+        w.write("receita");
+        let head = format!("dentro{}dois.ff", std::path::MAIN_SEPARATOR);
+        assert!(w.shows(&head) && w.shows("rawfile/receita.cfg"), "{:?}", w.seen);
+        w.click("rawfile/receita.cfg", Primary, 1);
+        assert!(w.shows("receita.cfg · dois.ff"), "{:?}", w.seen);
+        w.click("rawfile/receita.cfg", Primary, 2);
+        assert!(w.app.panel.is_none() && w.app.doc.as_ref().unwrap().path == dir.join("dentro/dois.ff") && w.chosen() == ["receita.cfg"], "{:?}", w.seen);
+
+        assert!(w.app.lent("rawfile/receita.cfg").is_none());
+        w.app.open(dir.join("um.ff"));
+        w.settle();
+        assert_eq!(w.app.lent("rawfile/receita.cfg"), Some(dir.join("dentro/dois.ff")));
+        // Com um pacote aberto, a pasta pergunta, mesmo no modo de edição.
+        w.app.cfg.edit_mode = true;
+        w.drop_files(&[&dir]);
+        assert!(w.shows("O que fazer com meu mod?") && w.shows("Colocar em um.ff") && w.shows("Carregar a pasta"), "{:?}", w.seen);
+        w.click("Cancelar", Primary, 1);
+
+        // O que aparece na pasta depois também entra na árvore, e ler de novo não tira a pessoa do lugar.
+        std::fs::create_dir_all(dir.join("nova")).unwrap();
+        project::create_blank(&dir.join("nova/tres.ff"), Game::WorldAtWar).unwrap();
+        side(&mut w, "meu mod", 1);
+        side(&mut w, "nova", 1);
+        assert!(w.names() == ["tres.ff"] && w.shows("Mostrar tres.ff"), "{:?}", w.seen);
+        w.click("Ler de novo", Primary, 1);
+        assert!(w.app.folder == dir.join("nova") && w.app.loaded.as_ref().unwrap().library.packages.iter().filter(|p| !p.is_loose()).count() == 3);
+        w.click("Esquecer a pasta", Primary, 1);
+        assert!(w.app.loaded.is_none() && library::loaded().is_none() && !w.shows("PASTA CARREGADA") && w.names() == ["tres.ff"]);
+
+        // Vários arquivos soltos sem nada aberto: dá para ver todos juntos ou compactar.
+        w.app.browse(base.clone());
+        w.settle();
+        w.drop_files(&[&dir.join("um.ff"), &dir.join("dentro/dois.ff")]);
+        assert!(w.shows("O que fazer com estes 2 arquivos?") && w.shows("Compactar…"), "{:?}", w.seen);
+        w.click("Abrir todos juntos", Primary, 1);
+        assert!(w.shows("um.ff") && w.shows("dentro") && w.shows("Mostrar dentro") && !w.shows("Mostrar nova"), "{:?}", w.seen);
+        w.app.forget_folder();
+        drop(w);
         std::fs::remove_dir_all(&base).unwrap();
     }
 }

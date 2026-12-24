@@ -14,7 +14,7 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn play(&mut self, pcm: &Arc<Pcm>, from: Duration, volume: f32) {
+    pub fn play(&mut self, pcm: &Arc<Pcm>, from: Duration, volume: f32, gain: f32) {
         self.stop();
         self.error = None;
         if self.device.is_none() {
@@ -32,7 +32,10 @@ impl Player {
         let (Some(device), Some(ch), Some(rate)) = (&self.device, NonZero::new(pcm.channels), NonZero::new(pcm.rate)) else { return };
         // Começar já no ponto pedido evita depender de busca na fila.
         let start = (from.as_secs_f64() * f64::from(pcm.rate)) as usize * usize::from(pcm.channels);
-        let data: Vec<f32> = pcm.samples[start.min(pcm.samples.len())..].iter().map(|&s| f32::from(s) / 32768.0).collect();
+        // O volume que o som terá no jogo, do mesmo jeito que ele seria gravado.
+        let made = (gain != 1.0).then(|| pcm.louder(gain));
+        let samples = made.as_ref().map_or(&pcm.samples, |p| &p.samples);
+        let data: Vec<f32> = samples[start.min(samples.len())..].iter().map(|&s| f32::from(s) / 32768.0).collect();
         let voice = Voice::connect_new(device.mixer());
         voice.set_volume(volume);
         voice.append(SamplesBuffer::new(ch, rate, data));

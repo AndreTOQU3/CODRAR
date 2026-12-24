@@ -6,6 +6,7 @@ use std::path::Path;
 use zip::write::SimpleFileOptions;
 use zip::{AesMode, CompressionMethod, ZipArchive, ZipWriter};
 
+use codrar_formats::fastfile::Game;
 use codrar_formats::lang::tr;
 use codrar_formats::t;
 
@@ -605,7 +606,11 @@ pub(crate) fn change(job: &Job, iwd: bool) -> Result<Report, RustyRarError> {
     };
     let version = match first_iwi.filter(|_| iwd) {
         Some(i) => codrar_formats::iwi::version(&head(&mut src, i, 4)?),
-        None => None,
+        None => match job.game {
+            Some(Game::WorldAtWar) => Some(6),
+            Some(Game::BlackOps) => Some(13),
+            _ => None,
+        },
     };
 
     // Os sons deste IWD dizem de que jogo ele é. Sem nenhum, valem as imagens.
@@ -624,6 +629,9 @@ pub(crate) fn change(job: &Job, iwd: bool) -> Result<Report, RustyRarError> {
         None => false,
     };
     let mut sources: Vec<(usize, String, Vec<u8>)> = Vec::new();
+    // Os que ficam em texto o jogo compila ao abrir, e no BO2 o limite dele vale também.
+    let bo2 = version.map_or(job.game == Some(Game::BlackOps2), |v| v == 27);
+    let mut texts: Vec<(String, Vec<u8>)> = Vec::new();
 
     let mut fresh: Vec<New> = Vec::new();
     for item in job.files() {
@@ -673,18 +681,24 @@ pub(crate) fn change(job: &Job, iwd: bool) -> Result<Report, RustyRarError> {
                 Some(&i) => crate::gsc::is_compiled(&head(&mut src, i, 16)?),
                 None => compiled,
             };
-            let text = if was { fs::read(&item.disk_path)? } else { Vec::new() };
-            if was && !crate::gsc::is_compiled(&text) {
+            let text = if was || bo2 { fs::read(&item.disk_path)? } else { Vec::new() };
+            if crate::gsc::is_compiled(&text) {
+                crate::gsc::fits(&name, &text)?;
+            } else if was {
                 sources.push((fresh.len(), name.replace('\\', "/"), text));
+            } else if bo2 {
+                texts.push((name.replace('\\', "/"), text));
             }
         }
         if fresh.iter().any(|n| n.name.eq_ignore_ascii_case(&name)) {
             return Err(RustyRarError::Other(t!("Dois dos arquivos escolhidos entrariam como {name}.", "Two of the chosen files would be inserted as {name}.")));
         }
         report.count(!old.is_empty());
-        let stored = old.first().map_or_else(|| plain.get(&extension(&name)).is_some_and(|p| *p), |&i| stored[i]);
+        // Nos IWD dos jogos os sons nunca são comprimidos.
+        let stored = old.first().map_or_else(|| plain.get(&extension(&name)).map_or(iwd && extension(&name) == "wav", |p| *p), |&i| stored[i]);
         fresh.push(New { name, data, disk: item.disk_path.clone(), old, stored });
     }
+    crate::gsc::texts_fit(texts, job.cancel)?;
     if !sources.is_empty() {
         job.tracker.set_current_file(tr("Compilando os scripts", "Compiling the scripts"));
         let texts: Vec<(String, Vec<u8>)> = sources.iter_mut().map(|s| (std::mem::take(&mut s.1), std::mem::take(&mut s.2))).collect();

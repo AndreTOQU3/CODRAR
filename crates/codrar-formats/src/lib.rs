@@ -1,5 +1,6 @@
 //! Leitores dos pacotes, texturas e sons de WaW (T4), BO1 (T5) e BO2 (T6) para PC.
 use crate::lang::tr;
+pub mod anim;
 pub mod audio;
 pub mod fastfile;
 mod flac;
@@ -9,6 +10,7 @@ pub mod iwi;
 pub mod lang;
 pub mod lzo;
 mod menu;
+pub mod mesh;
 pub mod names;
 mod schema;
 pub mod sound;

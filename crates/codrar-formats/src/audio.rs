@@ -258,10 +258,24 @@ impl Pcm {
         Self { rate, channels, samples, codec: self.codec }
     }
 
+    /// O mesmo som mais alto ou mais baixo. O que passaria do limite é arredondado aos poucos, para não estourar.
+    pub fn louder(&self, gain: f32) -> Self {
+        let peak = self.samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        let over = f32::from(peak) * gain > 32767.0;
+        let one = |&s: &i16| (level(f32::from(s) / 32768.0 * gain, over) * 32768.0).round().clamp(-32768.0, 32767.0) as i16;
+        Self { rate: self.rate, channels: self.channels, samples: self.samples.iter().map(one).collect(), codec: self.codec }
+    }
+
     pub fn to_wav(&self) -> Vec<u8> {
         let raw: Vec<u8> = self.samples.iter().flat_map(|s| s.to_le_bytes()).collect();
         wav_from_pcm(&raw, self.rate, self.channels)
     }
+}
+
+/// Uma amostra já amplificada, que nunca passa de 1. Se nada no som passaria (`over`), ela fica como está.
+fn level(x: f32, over: bool) -> f32 {
+    const FREE: f32 = 0.7;
+    if !over || x.abs() <= FREE { x } else { (FREE + (1.0 - FREE) * ((x.abs() - FREE) / (1.0 - FREE)).tanh()).copysign(x) }
 }
 
 /// Muda a taxa com um filtro sinc janelado. `step` é quanto se anda na origem a cada amostra nova.
@@ -299,6 +313,16 @@ impl Audio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn muda_o_volume_sem_estourar() {
+        let pcm = Pcm { rate: 48000, channels: 1, samples: vec![0, 1000, -1000, 20000, -30000], codec: "" };
+        assert_eq!(pcm.louder(0.5).samples, [0, 500, -500, 10000, -15000]);
+        assert_eq!(pcm.louder(1.0).samples, pcm.samples);
+        let high = pcm.louder(3.0).samples;
+        assert_eq!(high[..3], [0, 3000, -3000]);
+        assert!(high[3] > 30000 && high[4] < -32000, "{high:?}");
+    }
 
     #[test]
     fn muda_taxa_e_canais() {

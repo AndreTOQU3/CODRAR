@@ -52,6 +52,53 @@ pub fn original(version: &Path) -> PathBuf {
     all().iter().find(|x| same(&x.1, version)).map_or_else(|| version.to_path_buf(), |x| x.0.clone())
 }
 
+/// A pasta com os arquivos que acompanham uma versão, como o banco dos sons novos. Ao aplicar, eles vão para o lado do pacote.
+pub fn companions(version: &Path) -> PathBuf {
+    beside(version, ".com")
+}
+
+fn files(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_file()).collect()
+}
+
+/// Um arquivo que fica ao lado do pacote: o que acompanha as mudanças dele, se houver.
+pub fn neighbor(path: &Path, name: &str) -> PathBuf {
+    version(path).map(|v| companions(&v).join(name)).filter(|p| p.is_file()).unwrap_or_else(|| path.with_file_name(name))
+}
+
+/// Leva para `new` os arquivos que acompanham `old` e que ela não tem.
+pub(crate) fn carry(old: &Path, new: &Path) -> Result<(), RustyRarError> {
+    let to = companions(new);
+    for f in files(&companions(old)) {
+        let to = to.join(f.file_name().unwrap_or_default());
+        if !to.exists() {
+            fs::create_dir_all(companions(new))?;
+            duplicate(&f, &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// Põe ao lado de `path` os arquivos que acompanham `version`. A versão `keep` fica com os que estavam lá.
+pub(crate) fn place(version: &Path, path: &Path, backup: bool, keep: Option<&Path>, tracker: &ProgressTracker, cancel: &CancelToken) -> Result<(), RustyRarError> {
+    let mut ready = Vec::new();
+    // O destino só muda quando todos couberam no disco.
+    for f in files(&companions(version)) {
+        let to = path.with_file_name(f.file_name().unwrap_or_default());
+        let staged = Staged::new(beside(&to, &format!(".codrar-{}", std::process::id())));
+        copy(&f, &staged.0, tracker, cancel)?;
+        ready.push((staged, to));
+    }
+    for (staged, to) in &ready {
+        if let Some(dir) = keep.map(companions).filter(|_| to.is_file()) {
+            fs::create_dir_all(&dir)?;
+            duplicate(to, &dir.join(to.file_name().unwrap_or_default()))?;
+        }
+        swap(to, &staged.0, backup)?;
+    }
+    Ok(())
+}
+
 /// Pacotes com mudanças para aplicar.
 pub fn packages() -> Vec<PathBuf> {
     all().iter().map(|x| x.0.clone()).collect()
@@ -87,6 +134,7 @@ pub fn apply_package(path: &Path, backup: bool, keep: Option<&Path>, tracker: &P
     };
     cancel.check().map_err(undo)?;
     cod_fmt::close();
+    place(&from, path, backup, keep.filter(|_| kept), tracker, cancel).map_err(undo)?;
     let backup = swap(path, &staged.0, backup).map_err(undo)?;
     set(path, None);
     Ok(Applied { backup, kept, stamp: stamp(path)? })

@@ -2,17 +2,31 @@
 
 mod app;
 mod band;
+mod checkup;
 mod config;
 mod disk;
 mod drag;
+mod drop;
 mod edit;
 mod editor;
+mod find;
+mod fields;
+mod figure;
+mod grid;
+mod jump;
+mod motion;
+mod panels;
 mod player;
 mod preview;
+mod shelf;
 mod shell;
+mod solid;
 mod suggest;
 mod tabs;
 mod theme;
+mod tools;
+mod tree;
+mod verify;
 mod views;
 
 use rustyrar_core::cod::t;
@@ -28,6 +42,8 @@ pub struct Startup {
     pub open: Option<PathBuf>,
     pub item: Option<String>,
     pub capture: Option<PathBuf>,
+    /// A ferramenta que aparece na captura.
+    pub show: Option<String>,
     pub action: Option<Action>,
     pub direct3d: bool,
 }
@@ -53,6 +69,7 @@ fn parse() -> Startup {
             Some("--item") => s.item = next().map(|p| p.to_string_lossy().into_owned()),
             Some("--direct3d") => s.direct3d = true,
             Some("--captura") => s.capture = next(),
+            Some("--mostrar") => s.show = next().map(|p| p.to_string_lossy().into_owned()),
             _ => s.open = Some(PathBuf::from(a)),
         }
     }
@@ -66,7 +83,9 @@ fn main() {
         return;
     }
     let startup = parse();
-    config::Config::load().apply_language();
+    let cfg = config::Config::load();
+    cfg.apply_language();
+    cfg.apply_scripts();
     shell::repair();
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/codrar.png")).unwrap_or_default();
     let run = |renderer| {
@@ -75,7 +94,7 @@ fn main() {
                 .with_title("CODRAR")
                 .with_icon(icon.clone())
                 .with_inner_size([1280.0, 780.0])
-                .with_min_inner_size([960.0, 480.0])
+                .with_min_inner_size([960.0, 520.0])
                 .with_drag_and_drop(true),
             renderer,
             // Com arquivos na área de transferência, a biblioteca não avisaria do Ctrl+V.
@@ -86,6 +105,8 @@ fn main() {
         let startup = startup.clone();
         let create: eframe::AppCreator<'_> = Box::new(move |cc| {
             OPENED.store(true, Ordering::Relaxed);
+            // O que a pessoa escolheu nas opções vale mais do que o que o Plutonium diz.
+            rustyrar_core::games::find();
             Ok(Box::new(app::App::new(cc.egui_ctx.clone(), startup)))
         });
         eframe::run_native("CODRAR", options, create)

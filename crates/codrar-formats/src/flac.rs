@@ -40,7 +40,11 @@ fn crc(data: &[u8], poly: u16, bits: u32) -> u16 {
     if bits == 8 { sum & 0xff } else { sum }
 }
 
-const BLOCK: usize = 4096;
+/// Todos os sons do BO2 têm blocos deste tamanho. Com blocos maiores, o jogo toca só um chiado.
+const BLOCK: usize = 1024;
+
+/// O bloco com o nome do programa, do mesmo tamanho dos sons do jogo.
+const MAKER: &[u8; 32] = b"CODRAR FLAC encoder             ";
 
 /// Parâmetro de Rice com menos bits para um trecho, e quantos bits ele ocupa.
 fn rice(part: &[u32]) -> (u32, u64) {
@@ -114,7 +118,7 @@ pub fn encode(rate: u32, channels: u16, samples: &[i16]) -> Vec<u8> {
         let len = block.len() / ch;
         let mut w = Bits { out: Vec::new(), hold: 0, count: 0 };
         w.put(0xfff8, 16);
-        w.put(if len == BLOCK { 12 } else { 7 }, 4);
+        w.put(if len == BLOCK { 10 } else { 7 }, 4);
         w.put(rate_code, 4);
         w.put(ch as u32 - 1, 4);
         w.put(0b1000, 4); // 16 bits
@@ -140,7 +144,7 @@ pub fn encode(rate: u32, channels: u16, samples: &[i16]) -> Vec<u8> {
         (least, most) = (least.min(w.out.len() as u32), most.max(w.out.len() as u32));
         body.append(&mut w.out);
     }
-    let mut w = Bits { out: b"fLaC\x80\0\0\x22".to_vec(), hold: 0, count: 0 };
+    let mut w = Bits { out: b"fLaC\0\0\0\x22".to_vec(), hold: 0, count: 0 };
     w.put(BLOCK as u32, 16);
     w.put(BLOCK as u32, 16);
     w.put(if most == 0 { 0 } else { least }, 24);
@@ -152,6 +156,9 @@ pub fn encode(rate: u32, channels: u16, samples: &[i16]) -> Vec<u8> {
     w.put(frames as u32, 32);
     let raw: Vec<u8> = samples[..frames * ch].iter().flat_map(|s| s.to_le_bytes()).collect();
     w.out.extend(md5::Md5::digest(raw));
+    w.out.extend(b"\x84\0\0\x28\x20\0\0\0");
+    w.out.extend(MAKER);
+    w.out.extend([0; 4]);
     w.out.append(&mut body);
     w.out
 }
@@ -177,6 +184,8 @@ mod tests {
         for (channels, samples) in cases {
             let whole = samples.len() / usize::from(channels) * usize::from(channels);
             let file = super::encode(48000, channels, &samples);
+            // O mesmo começo dos sons do jogo: blocos de 1024 e o som a partir do byte 86.
+            assert_eq!((&file[8..12], &file[86..88]), (&[4, 0, 4, 0][..], &[0xff, 0xf8][..]));
             let crate::audio::Audio::Pcm(p) = crate::audio::decode(&file).unwrap() else { panic!() };
             assert_eq!((p.rate, p.channels), (48000, channels));
             assert!(p.samples == samples[..whole], "{channels} canais, {} amostras", samples.len());

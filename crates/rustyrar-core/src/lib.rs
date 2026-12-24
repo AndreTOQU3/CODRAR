@@ -2,19 +2,29 @@ pub mod detect;
 pub mod formats;
 pub mod gsc;
 pub mod change;
+pub mod compare;
+pub mod games;
+pub mod health;
+pub mod library;
 pub mod model;
 pub mod ops;
 pub mod pending;
 pub mod preview;
+pub mod project;
 pub mod progress;
+pub mod rename;
+pub mod scene;
+pub mod scripts;
 pub mod security;
+pub mod sounds;
+pub mod texts;
 pub mod tools;
 
 use codrar_formats::lang::tr;
 use thiserror::Error;
 
 pub use detect::{archive_folder_stem, detect_by_extension, detect_format};
-pub use change::{ChangeOptions, ChangeSummary, Existing, Stamp, change_package, origins};
+pub use change::{ChangeOptions, ChangeSummary, Existing, Graft, NewModel, Stamp, can_graft, change_package, origins};
 pub use model::{
     ArchiveEntry, ArchiveFormat, ArchiveListing, CompressionLevel, CreateOptions, ExtractOptions,
     ExtractTarget, OperationSummary, PreviewContent, TestSummary,

@@ -187,6 +187,14 @@ fn pack(data: &[u8], start: u64) -> Vec<u8> {
     out
 }
 
+/// Um pacote sem nenhuma imagem, com as duas partes que todo IPAK tem.
+pub fn blank(out: &Path) -> Result<()> {
+    let mut b = b"KAPI".to_vec();
+    [0x50000, 0x10000, 2, DATA, 0x8000, 0, 0, INDEX, 0x8000, 0, 0u32].iter().for_each(|v| b.extend(v.to_le_bytes()));
+    b.resize(0x10000, 0xa7);
+    Ok(std::fs::write(out, b)?)
+}
+
 /// Grava em `out` uma cópia do pacote com as imagens novas e sem as de `remove`. O espaço das que saem é
 /// fechado em pedaços inteiros, para que os blocos das outras continuem alinhados.
 pub fn change(path: &Path, out: &Path, items: &[Insert], remove: &HashSet<usize>, progress: zone::Progress) -> Result<()> {
@@ -339,20 +347,13 @@ pub fn change(path: &Path, out: &Path, items: &[Insert], remove: &HashSet<usize>
 mod tests {
     use super::*;
 
-    /// Um pacote vazio, com as duas partes que todo IPAK tem.
-    fn empty(path: &Path) {
-        let mut b = b"KAPI".to_vec();
-        [0x50000u32, 0x10000, 2, 2, 0x8000, 0, 0, 1, 0x8000, 0, 0].iter().for_each(|v| b.extend(v.to_le_bytes()));
-        b.resize(0x10000, 0xa7);
-        std::fs::write(path, b).unwrap();
-    }
-
     #[test]
     fn insere_substitui_e_guarda_o_nome() {
         let dir = std::env::temp_dir().join(format!("codrar-ipak-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (a, b) = (dir.join("a.ipak"), dir.join("b.ipak"));
-        empty(&a);
+        blank(&a).unwrap();
+        assert!(list(&a).unwrap().is_empty());
         let data = |seed: u32, len: usize| (0..len as u32).map(|i| (i.wrapping_mul(seed) >> 7) as u8).collect::<Vec<u8>>();
         let go = |from: &Path, to: &Path, items: Vec<Insert>| change(from, to, &items, &HashSet::new(), &|_, _| true).unwrap();
         // Tamanhos que passam por blocos, pedaços e janelas inteiras.

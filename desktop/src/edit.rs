@@ -23,6 +23,17 @@ pub enum Act {
     Paste,
     Move,
     Delete,
+    Rename,
+    /// Criar sons novos num .ff.
+    Sound,
+    /// Pôr num .ff um modelo novo.
+    Model,
+    /// Mudar como os sons de um .ff tocam.
+    Tune,
+    /// Trazer itens de outro .ff, com tudo o que eles usam.
+    Bring,
+    /// Mandar o jogo ler mais arquivos .ipak.
+    Read,
 }
 
 impl Act {
@@ -34,6 +45,11 @@ impl Act {
             Self::Paste => tr("colar", "paste"),
             Self::Move => tr("mover", "move"),
             Self::Delete => tr("apagar", "delete"),
+            Self::Rename => tr("renomear", "rename"),
+            Self::Sound | Self::Model => tr("adicionar", "add"),
+            Self::Tune => tr("ajustar", "adjust"),
+            Self::Bring => tr("trazer", "bring"),
+            Self::Read => tr("ler", "read"),
         }
     }
 }
@@ -103,6 +119,10 @@ pub struct Edit {
     pub change: Option<ChangeOptions>,
     /// Arquivos do disco e a pasta para onde vão.
     pub disk: Option<(disk::Act, Vec<PathBuf>, PathBuf)>,
+    /// Um arquivo do disco que muda de nome: o caminho de agora e o novo.
+    pub rename: Option<(PathBuf, PathBuf)>,
+    /// Áudios que vieram junto, e viram sons novos depois que os outros arquivos entrarem.
+    pub audio: Vec<PathBuf>,
     /// Pacote de onde os itens recortados saem, depois de chegarem ao destino.
     pub source: Option<ChangeOptions>,
     /// Arquivos recortados no Explorer que entraram num pacote: vão para a Lixeira quando ele for gravado.
@@ -118,7 +138,7 @@ type Ready = (TempDir, Vec<(PathBuf, String)>);
 
 impl Edit {
     pub fn new(act: Act, what: String, place: &Path) -> Self {
-        Self { act, what, place: place.to_path_buf(), take: None, write: Vec::new(), change: None, disk: None, source: None, recycle: Vec::new(), once: None, ready: Arc::default() }
+        Self { act, what, place: place.to_path_buf(), take: None, write: Vec::new(), change: None, disk: None, rename: None, audio: Vec::new(), source: None, recycle: Vec::new(), once: None, ready: Arc::default() }
     }
 
     /// "apagar 3 itens em mod.ff"
@@ -135,6 +155,13 @@ impl Edit {
             Act::Paste => t!("Colando em {place}", "Pasting into {place}"),
             Act::Move => t!("Movendo em {place}", "Moving in {place}"),
             Act::Delete => t!("Apagando em {place}", "Deleting in {place}"),
+            Act::Rename => t!("Renomeando {}", "Renaming {}", self.what),
+            Act::Sound => t!("Adicionando sons em {place}", "Adding sounds to {place}"),
+            Act::Model if self.change.as_ref().and_then(|c| c.model.as_ref()).is_some_and(|m| m.replace) => t!("Trocando o modelo em {place}", "Replacing the model in {place}"),
+            Act::Model => t!("Adicionando o modelo em {place}", "Adding the model to {place}"),
+            Act::Tune => t!("Mudando sons de {place}", "Changing sounds of {place}"),
+            Act::Bring => t!("Trazendo para {place}", "Bringing into {place}"),
+            Act::Read => t!("Corrigindo as texturas de {place}", "Fixing the textures of {place}"),
         }
     }
 }
@@ -216,6 +243,15 @@ impl History {
             c.into = Some(self.slot(&c.archive)?);
         }
         Ok(())
+    }
+
+    /// Um pacote mudou de nome: os passos dele falam de um arquivo que não existe mais.
+    pub fn gone(&mut self, package: &Path) {
+        let about = |s: &Step| s.parts.iter().any(|p| matches!(p, Part::Package { path, .. } if path == package));
+        self.past.retain(|s| !about(s));
+        self.future.retain(|s| !about(s));
+        self.disk.remove(package);
+        self.sweep();
     }
 
     #[cfg(test)]
@@ -473,6 +509,13 @@ fn copy_name(name: &str, folder: bool, taken: &dyn Fn(&str) -> bool) -> String {
 pub fn perform(e: &Edit, tracker: &ProgressTracker, cancel: &CancelToken) -> Result<Outcome, RustyRarError> {
     let start = Instant::now();
     let mut out = Outcome::default();
+    if let Some((from, to)) = &e.rename {
+        std::fs::rename(from, to)?;
+        out.text = t!("Nome novo: {}.", "New name: {}.", file_name(to));
+        out.step = Some(Step { label: e.label(), parts: vec![Part::Disk(vec![disk::Done::Moved { from: from.clone(), to: to.clone() }])] });
+        out.fresh = vec![to.clone()];
+        return Ok(out);
+    }
     let mut parts = Vec::new();
     let mut ready = e.ready.lock().unwrap_or_else(|p| p.into_inner()).take();
     let from = if e.take.is_some() && ready.is_none() { 0.3 } else { 0.0 };
@@ -566,7 +609,15 @@ pub fn perform(e: &Edit, tracker: &ProgressTracker, cancel: &CancelToken) -> Res
             Act::Create => t!("Criado: {}.", "Created: {}.", e.what),
             Act::Edit if e.write.len() > 1 => t!("Salvos: {}. Falta aplicar as alterações.", "Saved: {}. The changes still have to be applied.", e.what),
             Act::Edit => t!("Salvo: {}. Falta aplicar as alterações.", "Saved: {}. The changes still have to be applied.", e.what),
-            _ => t!("Adicionados: {new}. Substituídos: {old}.", "Added: {new}. Replaced: {old}."),
+            Act::Rename => t!("Nome novo: {}.", "New name: {}.", c.rename.first().map(|r| counted(&[r.1.clone()])).unwrap_or_default()),
+            Act::Sound if old == 0 => t!("Sons novos: {new}.", "New sounds: {new}."),
+            Act::Sound => t!("Sons novos: {new}. Trocados: {old}.", "New sounds: {new}. Replaced: {old}."),
+            Act::Model if old > 0 => t!("Modelo trocado: {}.", "Model replaced: {}.", e.what),
+            Act::Model => t!("Modelo novo: {}.", "New model: {}.", e.what),
+            Act::Tune => t!("Sons mudados: {}.", "Sounds changed: {}.", c.tunes.len() + c.louder.len()),
+            Act::Read => t!("O jogo agora lê {} com este pacote.", "The game now reads {} with this package.", e.what),
+            Act::Bring => t!("Trazidos: {new}. Substituídos: {old}.", "Brought: {new}. Replaced: {old}."),
+            Act::Insert | Act::Paste => t!("Adicionados: {new}. Substituídos: {old}.", "Added: {new}. Replaced: {old}."),
         };
         if !skipped.is_empty() {
             text += &t!(" Pulados: {}.", " Skipped: {}.", skipped.len());
@@ -809,7 +860,13 @@ impl App {
             Some((c, take)) => {
                 let mut items: Vec<String> = c.paths.iter().cloned().collect();
                 items.sort_unstable();
-                self.paste_items(take, items, cut, into)
+                let from = take.options.archive_path.clone();
+                let to = self.doc.as_ref().map(|d| d.path.clone());
+                match to.filter(|to| *to != from).and_then(|to| self.crossing(&from, &to, &items)) {
+                    Some(Ok(model)) => return self.model_from(from, Some(model), None),
+                    Some(Err(why)) => Err(why),
+                    None => self.paste_items(take, items, cut, into),
+                }
             }
             None => self.paste_files(into),
         };
@@ -854,6 +911,12 @@ impl App {
                 return Err(tr("Num .ff, a primeira pasta é o tipo do item. Ele só pode ser colado dentro dela.", "In a .ff, the first folder is the type of the item. It can only be pasted inside that folder.").into());
             }
             folder.clear();
+        }
+        // Entre dois .ff do mesmo jogo, os itens vêm inteiros, com o que usam, sem passar por um arquivo convertido.
+        if !same && !cut && format == ArchiveFormat::FastFile && (folder.is_empty() || items.iter().all(|p| parent(p) == folder)) && can_graft(&origin, &d.path, &items) {
+            let mut e = Edit::new(Act::Paste, what, &d.path);
+            e.change = Some(ChangeOptions { graft: Some(Graft { from: origin, items }), ..self.removal(d.path.clone(), d.password.clone(), Vec::new()) });
+            return Ok(e);
         }
         if same && items.iter().any(|p| folder == *p || folder.starts_with(&format!("{p}/"))) {
             return Err(tr("Uma pasta não pode ir para dentro dela mesma.", "A folder cannot go inside itself.").into());

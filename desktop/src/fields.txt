@@ -1,0 +1,69 @@
+# As opções de cada campo, vistas nas armas dos jogos (4 = WaW, 5 = BO1, 6 = BO2). `0` são os campos de sim ou não.
+0|ignoreAttachments|unlimitedAmmo|ammoCountClipRelative|sharedAmmo|applySpinPitch|requireLockonToFire|noAdsWhenMagEmpty|avoidDropCleanup|mountableWeapon|crosshairColorChange|rifleBullet|armorPiercing|boltAction|useAltTagFlash|useAntiLagRewind|isCarriedKillstreakWeapon|aimDownSight|rechamberWhileAds|reloadWhileAds|clipOnly|canUseInVehicle|noDropsOrRaises|cookOffHold|adsFire|cancelAutoHolsterWhenEmpty|suppressAmmoReserveDisplay|laserSight|laserSightDuringNightvision|bayonet|dualWield|hideThirdPerson|explodeOnGround|throwBack|retrievable|dieOnRespawn|noThirdPersonDropsOrRaises|continuousFire|useAsMelee|antiQuickScope|noPing|forceBounce|useDroppedModelAsStowed|noQuickDropWhenEmpty|keepCrosshairWhenADS|useOnlyAltWeaoponHideTagsInAltMode|altWeaponAdsOnly|altWeaponDisableSwitching|flipKillIcon|noAmmoOnDpadIcon|noPartialReload|segmentedReload|noADSAutoReload|blocksProne|silenced|dualMag|infrared|tvguided|airburstWeapon|isRollingGrenade|useBallisticPrediction|isValuable|isTacticalInsertion|isReviveWeapon|bUseRigidBodyOnVehicle|showIndicator|projExplosionEffectForceNormalUp|projExplosionEffect2ForceNormalUp|projExplosionEffect3ForceNormalUp|projExplosionEffect4ForceNormalUp|projExplosionEffect5ForceNormalUp|projImpactExplode|sentientImpactExplode|explodeWhenStationary|bulletImpactExplode|hasDetonator|plantable|timedDetonation|noCrumpleMissile|rotate|keepRolling|holdButtonToThrow|offhandHoldIsCancelable|freezeMovementWhenFiring|bDisallowAtMatchStart|isCameraSensor|isAcousticSensor|isLaserSensor|isHoldUseGrenade|holdBreathToSteady|mmsWeapon|mmsInScope|usingLeftHandProneIK|doGibbing|customBool0|customBool1|customBool2|fullMetalJacket|hollowPoint|rapidFire
+4|playerAnimType|autorifle|c4|gas|grenade|hold|mg|none|other|pistol|radio|reviver|rocketlauncher|smg|sniper
+4|weaponType|bomb|bullet|gas|grenade|projectile
+4|weaponClass|gas|grenade|mg|pistol|rifle|rocketlauncher|smg|spread|turret
+4|penetrateType|large|medium|none|small
+4|impactType|bullet_ap|bullet_large|bullet_small|grenade_explode|mortar_shell|none|rifle_grenade|rocket_explode|shotgun|tank_shell
+4|inventoryType|altmode|item|offhand|primary
+4|fireType|Full Auto|Single Shot
+4|clipType|bottom|left|lmg|ptrs|top
+4|offhandClass|Frag Grenade|None|Smoke Grenade
+4|activeReticleType|None
+4|hudIconRatio|1:1|2:1|4:1
+4|ammoCounterIconRatio|1:1|4:1
+4|ammoCounterClip|AltWeapon|Beltfed|Magazine|None|Rocket|ShortMagazine|Shotgun
+4|killIconRatio|1:1|2:1|4:1
+4|dpadIconRatio|1:1|2:1|4:1
+4|projExplosionType|fire|flashbang|grenade|napalmblob|none|rocket|smoke
+4|stickiness|Don't stick|Stick to all|Stick to ground, maintain yaw
+4|guidedMissileType|Ballistic|None
+4|adsOverlayReticle|crosshair|none
+4|stance|stand
+5|playerAnimType|ballisticknife|beltfed|briefcase|crossbow|default|dualwield|g11|grimreaper|hatchet|hold|m203|minigun|none|nopump|other|radio|rearclip|rearclipsniper|remotecontrol|reviver|sniper
+5|weaponType|bomb|bullet|gas|grenade|melee|projectile
+5|weaponClass|Killstreak Alt Stored Weapon|gas|grenade|melee|mg|non-player|pistol|rifle|rocketlauncher|smg|spread|turret
+5|penetrateType|large|medium|none|small
+5|impactType|blade|bolt|bullet_ap|bullet_large|bullet_small|bullet_xtreme|grenade_explode|mortar_shell|none|rifle_grenade|rocket_explode|shotgun|tank_shell
+5|inventoryType|altmode|item|melee|offhand|primary
+5|fireType|3-Round Burst|Full Auto|Minigun|Single Shot|Stacked Fire
+5|clipType|bottom
+5|offhandClass|Flash Grenade|Frag Grenade|Gear|None|Smoke Grenade
+5|offhandSlot|Equipment|Lethal grenade|None|Specific use|Tactical grenade
+5|activeReticleType|None
+5|hudIconRatio|1:1|2:1|4:1
+5|indicatorIconRatio|1:1|4:1
+5|ammoCounterIconRatio|1:1|4:1
+5|ammoCounterClip|AltWeapon|Beltfed|Magazine|None|Rocket|ShortMagazine|Shotgun
+5|killIconRatio|1:1|2:1|4:1
+5|dpadIconRatio|1:1|2:1|4:1
+5|projExplosionType|bolt|flashbang|grenade|heavy explosive|napalmblob|none|rocket|smoke
+5|stickiness|Don't stick|Stick to all|Stick to all, except ai and clients|Stick to flesh|Stick to ground, maintain yaw
+5|rotateType|Rotate both axis, grenade style|Rotate like a cylinder|Rotate one axis, blade style
+5|guidedMissileType|Ballistic|Hellfire|None|Sidewinder|TVGuided
+5|adsOverlayReticle|crosshair|none
+5|stance|stand
+6|playerAnimType|ballisticknife|beltfed|briefcase|crossbow|default|dualwield|g11|grimreaper|handleclip|hatchet|hold|m203|minigun|none|other|radio|rearclip|rearclipsniper|reviver|riotshield|singleknife|sniper|tablet
+6|weaponType|bomb|bullet|grenade|melee|projectile|riotshield
+6|weaponClass|grenade|item|melee|mg|pistol|pistol spread|rifle|rocketlauncher|smg|spread|turret
+6|penetrateType|large|medium|none|small
+6|impactType|blade|bolt|bullet_ap|bullet_large|bullet_small|bullet_xtreme|grenade_explode|mortar_shell|none|rocket_explode|shotgun
+6|inventoryType|altmode|dwlefthand|item|melee|offhand|primary
+6|fireType|2-Round Burst|3-Round Burst|4-Round Burst|5-Round Burst|Full Auto|Jetgun|Minigun|Single Shot
+6|clipType|bottom|left
+6|barrelType|Dual Barrel|Dual Barrel Alternate|Quad Barrel Alternate|Single
+6|offhandClass|Flash Grenade|Frag Grenade|Gear|None|Smoke Grenade
+6|offhandSlot|Equipment|Lethal grenade|None|Specific use|Tactical grenade
+6|activeReticleType|None
+6|hudIconRatio|1:1|2:1|4:1
+6|indicatorIconRatio|1:1|4:1
+6|ammoCounterIconRatio|1:1|4:1
+6|ammoCounterClip|AltWeapon|Beltfed|Magazine|None|Rocket|ShortMagazine|Shotgun
+6|killIconRatio|1:1|2:1|4:1
+6|dpadIconRatio|1:1|2:1|4:1
+6|projExplosionType|bolt|flashbang|grenade|none|rocket|shrapnel span|smoke
+6|stickiness|Don't stick|Stick to all|Stick to all, except ai and clients|Stick to flesh|Stick to ground|Stick to ground, maintain yaw
+6|rotateType|Rotate both axis, grenade style|Rotate like a cylinder|Rotate one axis, blade style
+6|guidedMissileType|Ballistic|Drone|Hellfire|Javelin|None|Sidewinder
+6|adsOverlayReticle|crosshair|none
+6|stance|duck|stand

@@ -2,6 +2,9 @@
 //! salvar compila de novo. Num pacote, salvar cria uma mudança que ainda falta aplicar.
 use crate::app::{App, Dialog, Msg, Row, Task, Waiting, file_name, sentence};
 use crate::edit::{Act, Edit, Write, counted};
+use crate::fields::{self, Fields};
+use crate::grid::Grid;
+use crate::jump;
 use crate::suggest::{self, Item, Own, Scripts};
 use crate::tabs::{After, Reading};
 use crate::theme;
@@ -73,11 +76,17 @@ pub struct Editor {
     focus: bool,
     /// Linha e coluna para onde o cursor vai.
     target: Option<(usize, usize)>,
+    /// O trecho que vai ficar selecionado, em letras.
+    select: Option<(usize, usize)>,
+    /// O último trecho selecionado. O egui desmancha a seleção quando o cursor sai do texto.
+    kept: Option<(usize, usize)>,
     /// Onde o cursor está.
     at: (usize, usize),
     pub serial: u64,
     game: Option<Game>,
     list: Option<Suggestions>,
+    pub grid: Grid,
+    fields: Fields,
 }
 
 /// A lista do preenchimento automático que está aberta.
@@ -183,6 +192,8 @@ impl Editor {
             game: suggest::game_of(&file),
             serial,
             list: None,
+            grid: Grid::default(),
+            fields: Fields::default(),
             file,
             entry,
             password,
@@ -201,6 +212,8 @@ impl Editor {
             id: egui::Id::unique(("editor", serial)),
             focus: true,
             target: Some((1, 1)),
+            select: None,
+            kept: None,
             at: (1, 1),
         }
     }
@@ -224,6 +237,68 @@ impl Editor {
     /// Volta para o texto, com o cursor onde ele estava.
     pub fn focus(&mut self) {
         self.focus = true;
+        self.list = None;
+    }
+
+    /// O cursor está neste texto.
+    pub fn focused(&self, ctx: &egui::Context) -> bool {
+        ctx.memory(|m| m.has_focus(self.id)) || self.in_grid(ctx)
+    }
+
+    /// O teclado está na grade de uma tabela.
+    pub fn in_grid(&self, ctx: &egui::Context) -> bool {
+        ctx.memory(|m| m.has_focus(self.id.with("grade")))
+    }
+
+    /// Uma tabela, que pode aparecer em grade.
+    fn table(&self) -> bool {
+        extension(&self.path()) == "csv" && self.text.len() <= COLORED
+    }
+
+    /// Começo e fim do que está selecionado, em letras.
+    pub fn chosen(&self, ctx: &egui::Context) -> Option<(usize, usize)> {
+        let range = egui::TextEdit::load_state(ctx, self.id)?.cursor.char_range()?;
+        let (a, b) = (range.primary.index.0, range.secondary.index.0);
+        let kept = self.kept.filter(|k| a == b && (b == k.0 || b == k.1) && !self.focused(ctx));
+        Some(kept.unwrap_or((a.min(b), a.max(b))))
+    }
+
+    /// Antes de o cursor sair do texto, guarda o que está selecionado.
+    pub fn keep(&mut self, ctx: &egui::Context) {
+        self.kept = self.chosen(ctx);
+    }
+
+    /// O texto selecionado, se for só um pedaço de uma linha.
+    pub fn chosen_text(&self, ctx: &egui::Context) -> Option<String> {
+        let (a, b) = self.chosen(ctx).filter(|(a, b)| a < b && b - a <= 200)?;
+        let text: String = self.text.chars().skip(a).take(b - a).collect();
+        (!text.contains('\n')).then_some(text)
+    }
+
+    /// Seleciona um trecho e rola até ele, sem tirar o cursor de onde está.
+    pub fn choose(&mut self, from: usize, to: usize) {
+        (self.select, self.kept) = (Some((from, to)), Some((from, to)));
+        self.target = None;
+    }
+
+    /// Vai para uma linha e coluna, com `size` letras selecionadas.
+    pub fn go(&mut self, to: (usize, usize), size: usize) {
+        let from = index(&self.text, to);
+        self.choose(from, (from + size).min(self.text.chars().count()));
+        self.focus();
+    }
+
+    /// Troca o texto inteiro. Ctrl+Z volta ao de antes.
+    pub fn rewrite(&mut self, ctx: &egui::Context, text: String) {
+        if let Some(mut state) = egui::TextEdit::load_state(ctx, self.id) {
+            let mut undoer = state.undoer();
+            undoer.add_undo(&(state.cursor.char_range().unwrap_or_default(), self.text.clone()));
+            state.set_undoer(undoer);
+            egui::TextEdit::store_state(ctx, self.id, state);
+        }
+        self.text = text;
+        self.changed = self.text != self.saved;
+        self.error = None;
         self.list = None;
     }
 
@@ -255,6 +330,10 @@ impl Editor {
     /// De onde vêm os outros scripts que este pode chamar: o pacote, ou a pasta do disco.
     pub fn home(&self) -> &Path {
         if self.entry.is_some() { &self.file } else { self.file.parent().unwrap_or(&self.file) }
+    }
+
+    pub fn password(&self) -> Option<String> {
+        self.password.clone()
     }
 
     /// Um script do servidor (`false`) ou do cliente (`true`).
@@ -378,6 +457,20 @@ impl App {
         }
     }
 
+    /// Abre um texto do pacote ou do disco com um trecho dele selecionado.
+    pub fn open_at(&mut self, file: PathBuf, entry: Option<String>, to: (usize, usize), size: usize) {
+        match self.tabs.find(&file, entry.as_deref()) {
+            Some(serial) => {
+                self.show_tab(serial);
+                self.tabs.all[self.tabs.at].go(to, size);
+            }
+            None => {
+                self.tabs.goto = Some((file.clone(), entry.clone(), to, size));
+                self.load_text(file, entry, None);
+            }
+        }
+    }
+
     /// Abre um texto numa aba nova, ou vai para a aba em que ele já está.
     pub fn open_text(&mut self, file: PathBuf, entry: Option<String>) {
         match self.tabs.find(&file, entry.as_deref()) {
@@ -450,7 +543,15 @@ impl App {
                 if let Some(t) = l.text {
                     let serial = self.tabs.number();
                     let e = Editor::new(r.file.clone(), r.entry.clone(), password, serial, t);
-                    self.tabs.push(Editor { locked: l.locked, stamp: l.stamp, print: l.print, ..e });
+                    let mut e = Editor { locked: l.locked, stamp: l.stamp, print: l.print, ..e };
+                    // Quem veio do jogo por uma busca não está ali para ser mudado.
+                    if e.entry.is_some() && self.doc.as_ref().is_none_or(|d| d.path != e.file) && games::of(&e.file).is_some_and(|r| games::is_game(&r)) {
+                        e.locked = Some(tr("Este script é do próprio jogo e aqui só dá para ler. Para mudar, copie para o seu mod.", "This script belongs to the game itself and is read-only here. To change it, copy it to your mod.").into());
+                    }
+                    if let Some((.., to, size)) = self.tabs.goto.take_if(|g| (&g.0, &g.1) == (&r.file, &r.entry)) {
+                        e.go(to, size);
+                    }
+                    self.tabs.push(e);
                     self.read_scripts(serial);
                     if r.version != pending::version(&r.file) {
                         self.load_text(r.file, r.entry, Some(serial));
@@ -772,7 +873,7 @@ impl App {
             // A faixa pode ter fechado a última aba.
             if self.tabs.at < self.tabs.all.len() {
                 let mut e = self.tabs.all.remove(self.tabs.at);
-                let (serial, [save, turned]) = (e.serial, self.text_pane(ui, &mut e));
+                let (serial, [save, turned, jump]) = (e.serial, self.text_pane(ui, &mut e));
                 self.tabs.all.insert(self.tabs.at, e);
                 if turned {
                     self.show_tab(serial);
@@ -780,31 +881,58 @@ impl App {
                 if save {
                     self.save_texts(vec![serial], None);
                 }
+                if jump && self.job.is_none() {
+                    self.jump();
+                }
             }
         });
     }
 
     /// Devolve se o botão de salvar foi apertado, e se o preenchimento automático foi ligado ou desligado.
-    fn text_pane(&mut self, ui: &mut egui::Ui, e: &mut Editor) -> [bool; 2] {
+    fn text_pane(&mut self, ui: &mut egui::Ui, e: &mut Editor) -> [bool; 3] {
         let p = theme::now();
         let muted = |t: &str| RichText::new(t).color(p.muted);
         let can = e.locked.is_none() && self.cfg.edit_mode;
-        let (mut save, mut turned) = (false, false);
+        let (mut save, mut turned, mut jump) = (false, false, false);
+        // A busca marca os trechos no texto, então com ela aberta é ele que aparece.
+        let weapon = fields::fits(&e.text);
+        let grid = (e.table() && self.cfg.grid || weapon && self.cfg.fields) && !self.tabs.find.open;
         ui.horizontal(|ui| {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let tip = if can { tr("Salva o texto (Ctrl+S). Um script entra compilado, a não ser que já esteja em texto no pacote.", "Saves the text (Ctrl+S). A script goes in compiled, unless it is already text in the package.") } else { tr("Ligue o Modo de edição", "Turn on Edit mode") };
                 if e.locked.is_none() && ui.add_enabled(can && e.changed && self.job.is_none(), theme::primary(tr("Salvar", "Save"))).on_hover_text(tip).on_disabled_hover_text(tip).clicked() {
                     save = true;
                 }
-                if can {
+                if can && !grid {
                     let tip = tr("Sugere funções e palavras enquanto você escreve. Tab confirma, as setas escolhem, Esc fecha e Ctrl+Espaço abre a lista.", "Suggests functions and words as you type. Tab accepts, the arrows choose, Esc closes and Ctrl+Space opens the list.");
                     if ui.checkbox(&mut self.cfg.autocomplete, tr("Autocompletar", "Autocomplete")).on_hover_text(tip).changed() {
                         self.cfg.save();
                         turned = true;
                     }
                 }
+                if e.client().is_some() {
+                    let tip = tr("Abre o script em que está a função do cursor, do mod ou do jogo. Também com F12, ou com Ctrl+clique no nome dela.", "Opens the script with the function at the cursor, from the mod or the game. Also with F12, or Ctrl+click on its name.");
+                    jump = ui.button(tr("Ir para a função", "Go to function")).on_hover_text(tip).clicked();
+                }
+                if e.table() {
+                    let tip = tr("Mostra a tabela em linhas e colunas. A barra de localizar mostra o texto.", "Shows the table in rows and columns. The find bar shows the text.");
+                    if ui.checkbox(&mut self.cfg.grid, tr("Grade", "Grid")).on_hover_text(tip).changed() {
+                        self.cfg.save();
+                        // O cursor continua na mesma linha.
+                        e.target = Some(if self.cfg.grid { e.at } else { (e.grid.line(), 1) });
+                        e.focus = true;
+                    }
+                }
+                if weapon {
+                    let tip = tr("Mostra cada valor numa linha, com o nome dele. A barra de localizar mostra o texto.", "Shows each value on its own line, with its name. The find bar shows the text.");
+                    if ui.checkbox(&mut self.cfg.fields, tr("Campos", "Fields")).on_hover_text(tip).changed() {
+                        self.cfg.save();
+                    }
+                }
                 let (line, column) = e.at;
-                ui.label(muted(&t!("Lin {line}, Col {column}", "Ln {line}, Col {column}")).small());
+                if !grid {
+                    ui.label(muted(&t!("Lin {line}, Col {column}", "Ln {line}, Col {column}")).small());
+                }
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     if e.locked.is_some() {
                         ui.label(muted(tr("só leitura", "read-only")));
@@ -826,15 +954,47 @@ impl App {
         if let Some(why) = &e.error {
             egui::ScrollArea::vertical().id_salt("erro").max_height(54.0).show(ui, |ui| ui.add(egui::Label::new(RichText::new(why).color(p.danger)).wrap().selectable(true)));
         }
+        let marks = self.find_bar(ui, e, can);
+        // A caixa ou a busca podem ter mudado neste quadro.
+        if e.table() && self.cfg.grid && !self.tabs.find.open {
+            let free = self.dialog.is_none() && self.job.is_none();
+            let to = e.target.take().map(|t| t.0).or_else(|| e.select.take().map(|s| e.text.chars().take(s.0).filter(|&c| c == '\n').count() + 1));
+            if let Some(line) = to {
+                e.grid.go_to(&e.text, line);
+            }
+            if std::mem::take(&mut e.focus) {
+                e.grid.focus();
+            }
+            let mut text = std::mem::take(&mut e.text);
+            let changed = e.grid.show(ui, e.id.with("grade"), &mut text, can, free);
+            e.text = text;
+            if changed {
+                e.changed = e.text != e.saved;
+                e.error = None;
+            }
+            return [save, turned, false];
+        }
+        if weapon && self.cfg.fields && !self.tabs.find.open {
+            (e.target, e.select, e.focus) = (None, None, false);
+            let mut text = std::mem::take(&mut e.text);
+            let changed = e.fields.show(ui, e.id.with("grade"), &mut text, &e.saved, can && self.dialog.is_none() && self.job.is_none());
+            e.text = text;
+            if changed {
+                e.changed = e.text != e.saved;
+                e.error = None;
+            }
+            return [save, turned, false];
+        }
         let nothing = Own::default();
         let own = self.tabs.scripts.iter().find(|s| e.client() == Some(s.client) && e.home() == s.home).map_or(&nothing, |s| &s.own);
-        text_area(ui, e, can, self.dialog.is_none() && self.job.is_none(), self.cfg.autocomplete.then_some(own));
-        [save, turned]
+        jump |= text_area(ui, e, can, self.dialog.is_none() && self.job.is_none(), self.cfg.autocomplete.then_some(own), &marks);
+        [save, turned, jump]
     }
 }
 
-/// O texto, com os números das linhas ao lado. Sem `own`, o preenchimento automático está desligado.
-fn text_area(ui: &mut egui::Ui, e: &mut Editor, can: bool, free: bool, own: Option<&Own>) {
+/// O texto, com os números das linhas ao lado. Sem `own`, o preenchimento automático está desligado. `marks` são os
+/// trechos que a barra de localizar achou. Devolve se a pessoa quer ir até a função que está no cursor.
+fn text_area(ui: &mut egui::Ui, e: &mut Editor, can: bool, free: bool, own: Option<&Own>, marks: &[(usize, usize)]) -> bool {
     let p = theme::now();
     let font = FontId::monospace(13.0);
     let lang = Lang::of(&e.path(), &e.text);
@@ -857,10 +1017,10 @@ fn text_area(ui: &mut egui::Ui, e: &mut Editor, can: bool, free: bool, own: Opti
         ui.ctx().request_repaint();
     }
     let mut go = None;
-    if let Some(to) = e.target.take() {
-        let cursor = CCursor::new(index(&e.text, to));
+    if let Some((from, to)) = e.select.take().or_else(|| e.target.take().map(|to| [index(&e.text, to); 2].into())) {
+        let cursor = CCursor::new(from);
         let mut state = egui::TextEdit::load_state(ui.ctx(), e.id).unwrap_or_default();
-        state.cursor.set_char_range(Some(CCursorRange::one(cursor)));
+        state.cursor.set_char_range(Some(CCursorRange::two(cursor, CCursor::new(to))));
         egui::TextEdit::store_state(ui.ctx(), e.id, state);
         go = Some(cursor);
     }
@@ -919,9 +1079,29 @@ fn text_area(ui: &mut egui::Ui, e: &mut Editor, can: bool, free: bool, own: Opti
         let at = shown.galley.layout_from_cursor(c.primary);
         e.at = (at.row + 1, at.column.0 + 1);
     }
-    let painter = ui.painter_at(left);
     let rows = &shown.galley.rows;
     let from = rows.partition_point(|r| shown.galley_pos.y + r.rect().bottom() < left.top());
+    if !marks.is_empty() {
+        let (painter, now) = (ui.painter_at(right), e.chosen(ui.ctx()));
+        let mut start: usize = rows[..from].iter().map(|r| r.char_count_including_newline().0).sum();
+        for r in &rows[from..] {
+            let origin = shown.galley_pos + r.pos.to_vec2();
+            if origin.y > right.bottom() {
+                break;
+            }
+            let end = start + r.char_count_including_newline().0;
+            for &(a, b) in marks[marks.partition_point(|m| m.1 <= start)..].iter().take_while(|m| m.0 < end) {
+                let x = |at: usize| origin.x + r.x_offset(egui::text::CharIndex(at.clamp(start, end) - start));
+                let rect = egui::Rect::from_x_y_ranges(x(a)..=x(b), origin.y..=origin.y + r.rect().height());
+                painter.rect_filled(rect, 2.0, p.amber.gamma_multiply(0.22));
+                if now == Some((a, b)) {
+                    painter.rect_stroke(rect, 2.0, egui::Stroke::new(1.5, p.amber), egui::StrokeKind::Outside);
+                }
+            }
+            start = end;
+        }
+    }
+    let painter = ui.painter_at(left);
     for (i, r) in rows.iter().enumerate().skip(from) {
         let y = shown.galley_pos.y + r.pos.y;
         if y > left.bottom() {
@@ -930,6 +1110,7 @@ fn text_area(ui: &mut egui::Ui, e: &mut Editor, can: bool, free: bool, own: Opti
         let color = if i + 1 == e.at.0 { p.text } else { p.muted.gamma_multiply(0.7) };
         painter.text(egui::pos2(left.right() - 6.0, y), egui::Align2::RIGHT_TOP, i + 1, font.clone(), color);
     }
+    e.client().is_some() && jump::asked(ui, &shown.response.response)
 }
 
 // ---- preenchimento automático ----

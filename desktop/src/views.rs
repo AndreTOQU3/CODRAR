@@ -1,13 +1,15 @@
 //! Desenho da janela.
 use crate::app::{App, Channels, Dialog, Kind, Msg, NewArchive, Pick, Place, Row, Sort, Task, Waiting, decimal, file_name, human};
 use crate::band::Grid;
-use crate::config::{Config, Language};
+use crate::config::{Config, Language, Scripts};
 use crate::edit::{Act, Next, named};
 use crate::editor;
 use crate::tabs::After;
+use crate::panels::Panel;
 use crate::preview::Content;
 use crate::theme::Theme;
-use crate::{drag, shell, theme};
+use crate::tools::volume_steps;
+use crate::{drag, shell, solid, theme};
 use eframe::egui::{self, Align, Color32, Key, Layout, Modifiers, RichText, Sense, Stroke, vec2};
 use egui_extras::{Column, TableBuilder};
 use rustyrar_core::cod::{lang::{self, tr}, t};
@@ -31,12 +33,12 @@ fn clock(d: Duration) -> String {
     decimal(format!("{}:{:02}.{}", t / 60, t % 60, d.subsec_millis() / 100))
 }
 
-fn muted(text: impl Into<String>) -> RichText {
+pub fn muted(text: impl Into<String>) -> RichText {
     RichText::new(text).color(theme::now().muted)
 }
 
 /// O nome de um botão que abre um menu.
-fn menu_label(text: &str) -> String {
+pub fn menu_label(text: &str) -> String {
     format!("{text} ⏷")
 }
 
@@ -82,10 +84,29 @@ pub fn icon_color(k: Kind) -> Color32 {
     }
 }
 
+/// Uma linha da barra lateral: o ícone, o nome e quantos itens há. Devolve se foi clicada.
+fn category(ui: &mut egui::Ui, on: bool, kind: Option<Kind>, label: &str, n: usize) -> bool {
+    let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, label));
+    let fill = if on { theme::now().select } else if r.hovered() { theme::now().hover } else { Color32::TRANSPARENT };
+    let p = ui.painter();
+    p.rect_filled(rect, 6.0, fill);
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let mid = rect.center().y;
+    if let Some(k) = kind {
+        p.text(egui::pos2(rect.left() + 8.0, mid), egui::Align2::LEFT_CENTER, k.icon(), font.clone(), icon_color(k));
+    }
+    p.text(egui::pos2(rect.left() + 30.0, mid), egui::Align2::LEFT_CENTER, label, font.clone(), theme::now().text);
+    p.text(egui::pos2(rect.right() - 8.0, mid), egui::Align2::RIGHT_CENTER, n, font, theme::now().muted);
+    r.clicked()
+}
+
 impl App {
     pub fn draw(&mut self, ui: &mut egui::Ui) {
         self.shortcuts();
-        self.dropped();
+        self.waiting_audio();
+        let files: Vec<PathBuf> = self.ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        self.dropped(files);
         let bar = egui::Frame::new().fill(theme::now().raised).inner_margin(egui::Margin::symmetric(10, 8));
         egui::Panel::top("ferramentas").frame(bar).show(ui, |ui| self.toolbar(ui));
         let waiting = pending::packages();
@@ -97,16 +118,23 @@ impl App {
         egui::Panel::bottom("estado").frame(low).show(ui, |ui| self.status_bar(ui));
         self.text_panel(ui);
         let side = egui::Frame::new().fill(theme::now().panel).inner_margin(10);
-        egui::Panel::left("categorias").frame(side).default_size(200.0).size_range(150.0..=320.0).show(ui, |ui| {
+        // A árvore da pasta carregada pede mais largura.
+        let (id, wide) = if self.loaded.is_some() && ui.available_width() > 1100.0 { ("pastas", 270.0) } else { ("categorias", 200.0) };
+        egui::Panel::left(id).frame(side).default_size(wide).size_range(150.0..=560.0).show(ui, |ui| {
+            self.loaded_tree(ui);
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.sidebar(ui));
         });
-        egui::Panel::right("previa").frame(side).default_size(400.0).size_range(260.0..=900.0).show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            self.preview_pane(ui);
-        });
-        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::now().bg).inner_margin(8)).show(ui, |ui| self.list(ui));
+        // A busca abre os textos no editor, e a lista de sons precisa da largura toda.
+        if !matches!(self.panel, Some(Panel::Finder(_) | Panel::Sounds(_))) {
+            egui::Panel::right("previa").frame(side).default_size(400.0).size_range(260.0..=900.0).show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                self.preview_pane(ui);
+            });
+        }
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(theme::now().bg).inner_margin(8)).show(ui, |ui| if self.panel.is_some() { self.draw_panel(ui) } else { self.list(ui) });
         self.dialogs();
         self.job_window();
+        self.hovering();
     }
 
     fn shortcuts(&mut self) {
@@ -115,11 +143,28 @@ impl App {
         }
         let ctx = self.ctx.clone();
         let hit = |m, k| ctx.input_mut(|i| i.consume_key(m, k));
+        // Ctrl+Shift+O vem antes, porque Ctrl+O também aceitaria.
+        if hit(Modifiers::COMMAND | Modifiers::SHIFT, Key::O) {
+            return self.pick_folder();
+        }
         if hit(Modifiers::COMMAND, Key::O) {
             self.pick_open();
         }
-        if hit(Modifiers::COMMAND, Key::F) {
-            self.focus_search = true;
+        if hit(Modifiers::COMMAND, Key::N) {
+            return self.new_package();
+        }
+        // Ctrl+Shift+F vem antes, porque Ctrl+F também aceitaria.
+        if hit(Modifiers::COMMAND | Modifiers::SHIFT, Key::F) {
+            return self.open_finder();
+        }
+        if hit(Modifiers::COMMAND | Modifiers::SHIFT, Key::G) {
+            return self.open_shelf();
+        }
+        if hit(Modifiers::COMMAND, Key::F) && !self.open_find(false) {
+            self.focus_finder();
+        }
+        if hit(Modifiers::COMMAND, Key::H) {
+            self.open_find(true);
         }
         if hit(Modifiers::COMMAND, Key::E) && self.doc.is_some() {
             self.pick_extract();
@@ -137,7 +182,18 @@ impl App {
                 return self.leave_text(After::Close(vec![e]));
             }
         }
-        if ctx.text_edit_focused() {
+        if ctx.text_edit_focused() || self.tabs.current().is_some_and(|e| e.in_grid(&ctx)) {
+            return;
+        }
+        // Ctrl+Shift+Z vem antes, porque Ctrl+Z também aceitaria.
+        if hit(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) || hit(Modifiers::COMMAND, Key::Y) {
+            return self.undo(true);
+        }
+        if hit(Modifiers::COMMAND, Key::Z) {
+            return self.undo(false);
+        }
+        // O resto vale para a lista, que agora não aparece.
+        if self.panel.is_some() {
             return;
         }
         // Com Tab num botão, Enter e Espaço são dele.
@@ -160,12 +216,8 @@ impl App {
                 self.activate(&r);
             }
         }
-        // Ctrl+Shift+Z vem antes, porque Ctrl+Z também aceitaria.
-        if hit(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z) || hit(Modifiers::COMMAND, Key::Y) {
-            return self.undo(true);
-        }
-        if hit(Modifiers::COMMAND, Key::Z) {
-            return self.undo(false);
+        if hit(Modifiers::NONE, Key::F2) {
+            return self.rename_item();
         }
         if hit(Modifiers::COMMAND, Key::C) || hit(Modifiers::COMMAND, Key::Insert) {
             return self.copy(false);
@@ -203,19 +255,11 @@ impl App {
         }
     }
 
-    fn dropped(&mut self) {
-        let files: Vec<PathBuf> = self.ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
-        if files.is_empty() || self.dialog.is_some() || self.job.is_some() {
-            return;
-        }
-        let one = files.len() == 1 && files[0].is_file();
-        // Com um pacote aberto, o que é solto entra nele. Um pacote solto sozinho é aberto.
-        if self.doc.is_some() && self.loading.is_none() && !(one && Kind::of(&files[0].to_string_lossy()) == Kind::Package) {
-            self.insert(files, self.insert_folder());
-        } else if one {
-            self.open(files[0].clone());
-        } else {
-            self.new_archive(files);
+    /// Áudios que vieram com outros arquivos: a vez deles é quando a pessoa já leu os avisos.
+    fn waiting_audio(&mut self) {
+        if self.dialog.is_none() && self.job.is_none() && self.loading.is_none() && !self.audio.is_empty() {
+            let audio = std::mem::take(&mut self.audio);
+            self.sounds_from(audio);
         }
     }
 
@@ -261,7 +305,8 @@ impl App {
     fn edit_menu(&mut self, ui: &mut egui::Ui, blank: bool) {
         ui.set_min_width(230.0);
         let mode = self.cfg.edit_mode;
-        let (some, editable, waiting) = (mode && !self.selected.is_empty(), self.editable(), !pending::packages().is_empty());
+        let some = mode && !self.selected.is_empty() && self.panel.is_none();
+        let (editable, waiting) = (self.editable(), !pending::packages().is_empty());
         let label = |redo: bool| {
             let word = if redo { tr("Refazer", "Redo") } else { tr("Desfazer", "Undo") };
             self.history.next(redo).map_or(word.to_owned(), |s| format!("{word}: {}", s.label))
@@ -272,12 +317,13 @@ impl App {
             (3, tr("Copiar", "Copy").to_owned(), "Ctrl+C", some),
             (4, tr("Colar", "Paste").to_owned(), "Ctrl+V", self.can_paste()),
             (5, tr("Apagar", "Delete").to_owned(), "Del", some && editable),
+            (8, tr("Renomear…", "Rename…").to_owned(), "F2", some && editable && self.selected.len() == 1),
             (6, tr("Aplicar alterações", "Apply changes").to_owned(), "Ctrl+S", waiting),
             (7, tr("Descartar alterações", "Discard changes").to_owned(), "", mode && waiting),
         ];
         let mut chosen = None;
         for (k, text, keys, on) in undo.into_iter().chain(rest) {
-            if blank && (matches!(k, 2 | 3 | 5) || k > 5 && !waiting) {
+            if blank && (matches!(k, 2 | 3 | 5 | 8) || k > 5 && !waiting) {
                 continue;
             }
             if !blank && k == 2 || k == 6 {
@@ -296,17 +342,26 @@ impl App {
             Some(4) => self.paste(None),
             Some(5) => self.delete(),
             Some(6) => self.apply(),
+            Some(8) => self.rename_item(),
             Some(_) => self.discard(),
             None => {}
         }
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
+        // Numa janela estreita, os nomes curtos deixam todos os botões caberem.
+        let narrow = ui.available_width() < 1165.0;
         ui.horizontal(|ui| {
             if ui.add(theme::primary(tr("Abrir", "Open"))).on_hover_text("Ctrl+O").clicked() {
                 self.pick_open();
             }
-            ui.separator();
+            let tip = tr("Mostra tudo o que há numa pasta, com as pastas de dentro. As texturas de um arquivo servem para a prévia dos outros. (Ctrl+Shift+O)", "Shows everything in a folder, including its subfolders. The textures of one file are used in the preview of the others. (Ctrl+Shift+O)");
+            if ui.add_enabled(self.job.is_none(), egui::Button::new(if narrow { tr("Pasta", "Folder") } else { tr("Carregar pasta", "Load folder") })).on_hover_text(tip).clicked() {
+                self.pick_folder();
+            }
+            if !narrow {
+                ui.separator();
+            }
             let ready = self.doc.is_some() && self.job.is_none();
             let tip = if self.doc.is_some() { tr("Extrair o que está no pacote", "Extract what is in the package") } else { tr("Abra um pacote para extrair", "Open a package to extract") };
             ui.add_enabled_ui(ready, |ui| {
@@ -320,12 +375,12 @@ impl App {
                 "Ao extrair, grava os scripts compilados do BO2 como código-fonte. Os de WaW e BO1 já são texto.",
                 "When extracting, writes compiled BO2 scripts as source code. WaW and BO1 scripts are already text.",
             );
-            if ui.checkbox(&mut self.cfg.decompile, tr("Descompilar GSC/CSC", "Decompile GSC/CSC")).on_hover_text(tip).changed() {
+            if ui.checkbox(&mut self.cfg.decompile, if narrow { tr("Descompilar", "Decompile") } else { tr("Descompilar GSC/CSC", "Decompile GSC/CSC") }).on_hover_text(tip).changed() {
                 self.cfg.save();
             }
             ui.separator();
-            let tip = tr("Libera inserir, criar, editar, apagar, copiar, colar, recortar, desfazer e refazer", "Enables insert, create, edit, delete, copy, paste, cut, undo and redo");
-            if ui.checkbox(&mut self.cfg.edit_mode, tr("Modo de edição", "Edit mode")).on_hover_text(tip).changed() {
+            let tip = tr("Libera inserir, criar, editar, renomear, apagar, copiar, colar, recortar, desfazer e refazer", "Enables insert, create, edit, rename, delete, copy, paste, cut, undo and redo");
+            if ui.checkbox(&mut self.cfg.edit_mode, if narrow { tr("Edição", "Edit") } else { tr("Modo de edição", "Edit mode") }).on_hover_text(tip).changed() {
                 self.edit_mode_changed();
             }
             ui.add_enabled_ui(self.cfg.edit_mode && self.job.is_none(), |ui| {
@@ -350,6 +405,7 @@ impl App {
                     ui.close();
                 }
             });
+            self.tools_menu(ui);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button(tr("Opções", "Options")).clicked() {
                     self.dialog = Some(Dialog::Settings { shell: shell::enabled() });
@@ -440,7 +496,10 @@ impl App {
 
     fn sidebar(&mut self, ui: &mut egui::Ui) {
         let mut chosen = None;
-        if let Some(d) = &self.doc {
+        if self.in_loaded() || matches!(&self.panel, Some(Panel::Shelf(s)) if s.folder) {
+            // As categorias são as da pasta inteira, e não as do pacote.
+            self.loaded_kinds(ui);
+        } else if let Some(d) = &self.doc {
             ui.label(muted(tr("CONTEÚDO", "CONTENTS")).small());
             let total: usize = d.counts.values().sum();
             let all = (None, tr("Todos", "All"), total);
@@ -453,19 +512,7 @@ impl App {
                     continue;
                 }
                 let on = self.filter == kind;
-                let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
-                r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, label));
-                let fill = if on { theme::now().select } else if r.hovered() { theme::now().hover } else { Color32::TRANSPARENT };
-                let p = ui.painter();
-                p.rect_filled(rect, 6.0, fill);
-                let font = egui::TextStyle::Body.resolve(ui.style());
-                let mid = rect.center().y;
-                if let Some(k) = kind {
-                    p.text(egui::pos2(rect.left() + 8.0, mid), egui::Align2::LEFT_CENTER, k.icon(), font.clone(), icon_color(k));
-                }
-                p.text(egui::pos2(rect.left() + 30.0, mid), egui::Align2::LEFT_CENTER, label, font.clone(), theme::now().text);
-                p.text(egui::pos2(rect.right() - 8.0, mid), egui::Align2::RIGHT_CENTER, n, font, theme::now().muted);
-                if r.clicked() {
+                if category(ui, on, kind, label, n) {
                     chosen = Some(kind);
                 }
             }
@@ -494,13 +541,47 @@ impl App {
                 }
             }
             if let Some(p) = open {
-                if p.exists() {
+                if p.is_dir() {
+                    self.load_folder(vec![p]);
+                } else if p.exists() {
                     self.open(p);
                 } else {
                     self.cfg.recent.retain(|x| *x != p);
                     self.status = tr("Esse arquivo não existe mais.", "That file no longer exists.").into();
                 }
             }
+        }
+    }
+
+    /// Os tipos do que há na pasta carregada. "Todos" é a própria pasta, como está no disco.
+    fn loaded_kinds(&mut self, ui: &mut egui::Ui) {
+        let Some(l) = &self.loaded else { return };
+        ui.label(muted(tr("NA PASTA INTEIRA", "IN THE WHOLE FOLDER")).small());
+        let shelf = match &self.panel {
+            Some(Panel::Shelf(s)) if s.folder => Some(s.kind),
+            _ => None,
+        };
+        let mut chosen = None;
+        let others = l.counts.get(&(Kind::Package as u8)).copied().unwrap_or(0);
+        if category(ui, shelf.is_none(), None, tr("Todos", "All"), crate::tree::total(l)) {
+            chosen = Some(None);
+        }
+        for k in Kind::FILTERS {
+            let n = l.counts.get(&(k as u8)).copied().unwrap_or(0) + if k == Kind::Other { others } else { 0 };
+            if n > 0 && category(ui, shelf == Some(Some(k)), Some(k), k.label(), n) {
+                chosen = Some(Some(k));
+            }
+        }
+        ui.add_space(14.0);
+        match (chosen, &mut self.panel) {
+            (Some(None), Some(_)) => self.close_panel(),
+            // O que já foi escrito continua valendo para o outro tipo.
+            (Some(kind), Some(Panel::Shelf(s))) if s.folder => {
+                s.kind = kind;
+                s.find();
+            }
+            (Some(kind @ Some(_)), _) => self.search_loaded(kind),
+            _ => {}
         }
     }
 
@@ -746,6 +827,7 @@ impl App {
                             (8, tr("Copiar", "Copy")),
                             (9, tr("Colar", "Paste")),
                             (10, tr("Apagar", "Delete")),
+                            (12, tr("Renomear…", "Rename…")),
                             (6, tr("Inserir arquivos…", "Insert files…")),
                             (3, tr("Compactar…", "Compress…")),
                             (4, tr("Copiar nome", "Copy name")),
@@ -756,7 +838,7 @@ impl App {
                                 1 | 2 => in_doc,
                                 3 => !in_doc,
                                 6 => insertable,
-                                7 | 9 | 10 => editable,
+                                7 | 9 | 10 | 12 => editable,
                                 11 => r.kind.in_editor(),
                                 _ => true,
                             };
@@ -768,6 +850,7 @@ impl App {
                                 8 => "Ctrl+C",
                                 9 => "Ctrl+V",
                                 10 => "Del",
+                                12 => "F2",
                                 _ => "",
                             };
                             let mut button = egui::Button::new(label);
@@ -776,6 +859,7 @@ impl App {
                             }
                             let on = match k {
                                 9 => self.can_paste(),
+                                12 => self.cfg.edit_mode && self.selected.len() < 2,
                                 6..=8 | 10 | 11 => self.cfg.edit_mode,
                                 _ => true,
                             };
@@ -855,6 +939,7 @@ impl App {
             9 => self.paste((row.kind == Kind::Folder).then(|| row.path.clone())),
             10 => self.delete(),
             11 => self.edit_chosen(),
+            12 => self.rename_item(),
             _ => self.reveal(row),
         }
     }
@@ -873,7 +958,7 @@ impl App {
             return;
         };
         let size = human(reply.size);
-        let mut save = None;
+        let (mut save, mut shape) = (None, false);
         let mut buttons = |ui: &mut egui::Ui, convert: Option<&str>| {
             ui.horizontal(|ui| {
                 if let Some(c) = convert {
@@ -985,6 +1070,7 @@ impl App {
                 self.audio(ui, &pcm, &peaks);
             }
             Content::Text { text, truncated } => {
+                shape = v.data && ui.button(tr("Ver em 3D", "See in 3D")).clicked();
                 ui.label(muted(format!("{size}{}", if *truncated { tr(" · mostrando só o começo", " · showing only the beginning") } else { "" })));
                 let mut copy = false;
                 buttons(ui, None);
@@ -1027,6 +1113,24 @@ impl App {
                     }
                 }
             }
+            Content::Model(scene) => {
+                let (scene, inside) = (scene.clone(), v.request.1.as_deref().is_some_and(|e| !e.ends_with(".glb")));
+                let ask = solid::pane(ui, &mut v.look, &mut v.texture, &mut v.drawn, &v.request.0, inside, inside && v.request.1.as_deref().is_some_and(|e| e.starts_with("material/")), &scene);
+                self.view_mode = v.look.mode;
+                if let Some(a) = ask {
+                    self.model_asked(a);
+                }
+                return;
+            }
+            Content::Anim(show) => {
+                let show = show.clone();
+                let ask = crate::motion::pane(ui, v, &show);
+                self.view_mode = v.look.mode;
+                if let Some(a) = ask {
+                    self.motion_asked(a, &show);
+                }
+                return;
+            }
             Content::Hex(dump) => {
                 ui.label(muted(t!("Dados binários · {size}", "Binary data · {size}")));
                 buttons(ui, None);
@@ -1038,9 +1142,13 @@ impl App {
         if let Some(convert) = save {
             self.save_media(convert);
         }
+        if shape {
+            self.model_data(false);
+        }
     }
 
     fn audio(&mut self, ui: &mut egui::Ui, pcm: &rustyrar_core::cod::audio::Pcm, peaks: &[f32]) {
+        let gain = self.view.as_ref().map_or(1.0, |v| v.gain);
         let total = Self::duration(pcm);
         let now = self.position().min(total);
         let (area, r) = ui.allocate_exact_size(vec2(ui.available_width(), 130.0), Sense::click_and_drag());
@@ -1051,6 +1159,7 @@ impl App {
         for b in 0..bars {
             let (a, z) = (b * peaks.len() / bars, ((b + 1) * peaks.len()).div_ceil(bars));
             let peak = peaks.get(a..z.min(peaks.len())).unwrap_or_default().iter().copied().fold(0.0, f32::max);
+            let peak = (peak * gain).min(1.0);
             let x = area.left() + (b as f32 + 0.5) * area.width() / bars as f32;
             let half = (peak * (area.height() / 2.0 - 8.0)).max(1.0);
             let color = if (b as f32) < done * bars as f32 { theme::now().accent } else { theme::now().select };
@@ -1073,15 +1182,59 @@ impl App {
             ui.label(format!("{} / {}", clock(now), clock(total)));
         });
         ui.horizontal(|ui| {
-            ui.label(muted("Volume"));
+            ui.label(muted(tr("Volume aqui", "Volume here"))).on_hover_text(tr("Só muda o que você ouve no CODRAR.", "Only changes what you hear in CODRAR."));
             if ui.add(egui::Slider::new(&mut self.cfg.volume, 0.0..=1.0).show_value(false)).changed() {
                 self.player.set_volume(self.cfg.volume);
             }
             ui.checkbox(&mut self.cfg.repeat, tr("Repetir", "Repeat"));
             ui.checkbox(&mut self.cfg.autoplay, tr("Tocar ao selecionar", "Play on select"));
         });
+        self.game_volume(ui);
         if let Some(e) = &self.player.error {
             ui.label(RichText::new(e).color(theme::now().danger));
+        }
+    }
+
+    /// O volume que o som terá no jogo. A prévia já toca com ele.
+    fn game_volume(&mut self, ui: &mut egui::Ui) {
+        let Some(mut gain) = self.view.as_ref().map(|v| v.gain) else { return };
+        let before = gain;
+        ui.add_space(10.0);
+        ui.separator();
+        ui.label(RichText::new(tr("Volume no jogo", "Volume in the game")).strong());
+        ui.label(muted(tr("100% é como o som está agora. Mude e aperte Tocar para ouvir como vai ficar.", "100% is how the sound is now. Change it and press Play to hear how it will be.")));
+        let mut settled = false;
+        ui.horizontal(|ui| {
+            if let Some(v) = volume_steps(ui, gain) {
+                (gain, settled) = (v, true);
+            }
+            let mut shown = (gain * 100.0).round();
+            let r = ui.add(egui::Slider::new(&mut shown, 0.0..=400.0).step_by(5.0).suffix("%"));
+            if r.changed() {
+                gain = shown / 100.0;
+            }
+            settled |= r.drag_stopped() || r.changed() && !r.dragged();
+        });
+        if let Some(v) = &mut self.view {
+            v.gain = gain;
+        }
+        if settled && self.player.playing() {
+            self.play_from(self.position());
+        }
+        let why = if before == 1.0 { Some(tr("Mude o volume primeiro", "Change the volume first")) } else { self.cannot_volume() };
+        ui.horizontal(|ui| {
+            let r = ui.add_enabled(why.is_none() && self.job.is_none(), theme::primary(tr("Guardar volume", "Save volume")));
+            if r.on_disabled_hover_text(why.unwrap_or_default()).clicked() {
+                self.keep_volume();
+            }
+            if ui.add_enabled(before != 1.0, egui::Button::new(tr("Voltar a 100%", "Back to 100%"))).clicked() {
+                if let Some(v) = &mut self.view {
+                    v.gain = 1.0;
+                }
+            }
+        });
+        if let Some(why) = why.filter(|_| before != 1.0) {
+            ui.label(muted(format!("{why}.")));
         }
     }
 
@@ -1174,8 +1327,11 @@ impl App {
         let mut keep = true;
         let mut then: Option<Box<dyn FnOnce(&mut Self)>> = None;
         let shown = egui::Modal::new(egui::Id::unique("dialogo")).show(&ctx, |ui| {
-            ui.set_width(440.0);
+            let room = ui.ctx().content_rect().width() - 60.0;
+            ui.set_width(if let Dialog::Tool(f) = &dialog { f.width().min(room) } else { 440.0 });
             match &mut dialog {
+                Dialog::Tool(form) => (keep, then) = self.tool_form(ui, form),
+                Dialog::Dropped(d) => (keep, then) = self.drop_form(ui, d),
                 Dialog::Error(e) => {
                     ui.heading(tr("Não deu certo", "Something went wrong"));
                     ui.label(e.as_str());
@@ -1311,6 +1467,41 @@ impl App {
                             tr(
                                 "Não é seguro apagar itens dos arquivos originais do jogo: ele pode dar erro ou nem abrir. Isso só é recomendado em mods.",
                                 "It is not safe to delete items from the original game files: the game may crash or not start at all. This is only recommended for mods.",
+                            ),
+                        ),
+                        Act::Rename => (
+                            tr("⚠ Renomear itens do pacote?", "⚠ Rename items in the package?"),
+                            tr(
+                                "Não é seguro renomear itens dos arquivos originais do jogo: ele pode dar erro ou nem abrir. Isso só é recomendado em mods.",
+                                "It is not safe to rename items in the original game files: the game may crash or not start at all. This is only recommended for mods.",
+                            ),
+                        ),
+                        Act::Read => (
+                            tr("⚠ Corrigir as texturas do pacote?", "⚠ Fix the textures of the package?"),
+                            tr(
+                                "Não é seguro mudar os arquivos originais do jogo: ele pode dar erro ou nem abrir. Isso só é recomendado em mods.",
+                                "It is not safe to change the original game files: the game may crash or not start at all. This is only recommended for mods.",
+                            ),
+                        ),
+                        Act::Bring => (
+                            tr("⚠ Trazer itens para o pacote?", "⚠ Bring items into the package?"),
+                            tr(
+                                "Não é seguro adicionar itens aos arquivos originais do jogo: ele pode dar erro ou nem abrir. Isso só é recomendado em mods.",
+                                "It is not safe to add items to the original game files: the game may crash or not start at all. This is only recommended for mods.",
+                            ),
+                        ),
+                        Act::Model => (
+                            tr("⚠ Pôr o modelo no pacote?", "⚠ Put the model in the package?"),
+                            tr(
+                                "Não é seguro adicionar ou trocar itens dos arquivos originais do jogo: ele pode dar erro ou nem abrir. Isso só é recomendado em mods.",
+                                "It is not safe to add or replace items in the original game files: the game may crash or not start at all. This is only recommended for mods.",
+                            ),
+                        ),
+                        Act::Sound | Act::Tune => (
+                            if *act == Act::Sound { tr("⚠ Adicionar sons ao pacote?", "⚠ Add sounds to the package?") } else { tr("⚠ Mudar sons do pacote?", "⚠ Change sounds in the package?") },
+                            tr(
+                                "Não é seguro mudar os sons dos arquivos originais do jogo: ele pode dar erro ou nem abrir. Isso só é recomendado em mods.",
+                                "It is not safe to change sounds in the original game files: the game may crash or not start at all. This is only recommended for mods.",
                             ),
                         ),
                     };
@@ -1469,12 +1660,19 @@ impl App {
                             ];
                             changed |= choice(ui, "foco", &mut self.cfg.focus, &names);
                             ui.end_row();
+                            ui.label(tr("Limite dos scripts do BO2", "BO2 script limit"));
+                            let names = [
+                                (Scripts::Vanilla, tr("Vanilla: 64 KB, como no jogo", "Vanilla: 64 KB, like the game")),
+                                (Scripts::Modern, tr("Modern: sem limite", "Modern: no limit")),
+                            ];
+                            changed |= choice(ui, "limite", &mut self.cfg.scripts, &names);
+                            ui.end_row();
                         });
                         if changed {
                             then = Some(Box::new(|s| s.settings_changed()));
                         }
                         ui.add_space(4.0);
-                        let mode = tr("Modo de edição: inserir, criar, editar, apagar, copiar, colar, desfazer", "Edit mode: insert, create, edit, delete, copy, paste, undo");
+                        let mode = tr("Modo de edição: inserir, criar, editar, renomear, apagar, copiar, colar, desfazer", "Edit mode: insert, create, edit, rename, delete, copy, paste, undo");
                         if ui.checkbox(&mut self.cfg.edit_mode, mode).changed() {
                             then = Some(Box::new(|s| s.edit_mode_changed()));
                         }
@@ -1483,7 +1681,7 @@ impl App {
                         ui.label(tr("Avisar antes de:", "Warn before:"));
                         ui.indent("avisos", |ui| {
                             for (on, text) in [
-                                (&mut self.cfg.warn_insert, tr("Inserir, criar, colar, recortar ou apagar itens de um pacote", "Inserting, creating, pasting, cutting or deleting items in a package")),
+                                (&mut self.cfg.warn_insert, tr("Inserir, criar, renomear, colar, recortar ou apagar itens de um pacote", "Inserting, creating, renaming, pasting, cutting or deleting items in a package")),
                                 (&mut self.cfg.warn_replace, tr("Substituir itens de um pacote que têm o mesmo nome", "Replacing items in a package that have the same name")),
                                 (&mut self.cfg.warn_apply, tr("Aplicar as alterações no arquivo original", "Applying the changes to the original file")),
                                 (&mut self.cfg.warn_overwrite, tr("Substituir arquivos do disco ao extrair", "Replacing files on the disk when extracting")),
@@ -1587,7 +1785,7 @@ fn answer(ui: &mut egui::Ui, skip: Option<&str>, forget: &str) -> Option<Answer>
 }
 
 /// Lista de escolha. Devolve se a opção mudou.
-fn choice<T: PartialEq + Copy>(ui: &mut egui::Ui, id: &str, value: &mut T, names: &[(T, &str)]) -> bool {
+pub fn choice<T: PartialEq + Copy>(ui: &mut egui::Ui, id: &str, value: &mut T, names: &[(T, &str)]) -> bool {
     let before = *value;
     let now = names.iter().find(|n| n.0 == before).map_or("", |n| n.1);
     egui::ComboBox::from_id_salt(id).width(260.0).selected_text(now).show_ui(ui, |ui| {

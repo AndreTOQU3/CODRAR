@@ -3,6 +3,7 @@ use eframe::egui;
 use crate::app::Kind;
 use rustyrar_core::cod::{audio, image as cod_image, sound, text};
 use rustyrar_core::cod::lang::tr;
+use rustyrar_core::scene::{self, Cast, Scene, Show};
 use rustyrar_core::{gsc, read_entry};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,6 +15,11 @@ pub struct Request {
     pub file: PathBuf,
     pub entry: Option<String>,
     pub password: Option<String>,
+    /// De um modelo, o texto dele em vez da forma em 3D.
+    pub data: bool,
+    /// De uma animação, os modelos escolhidos e o pacote deles.
+    pub cast: Option<Cast>,
+    pub house: Option<PathBuf>,
 }
 
 pub enum Content {
@@ -21,6 +27,8 @@ pub enum Content {
     Audio(Sound),
     Text { text: String, truncated: bool },
     Script(Script),
+    Model(Arc<Scene>),
+    Anim(Arc<Show>),
     Hex(String),
     Error(String),
 }
@@ -67,6 +75,24 @@ pub fn start(ctx: egui::Context) -> (Sender<Request>, Receiver<Reply>) {
 }
 
 fn load(r: &Request) -> Reply {
+    if let Some(entry) = r.entry.as_deref().filter(|e| scene::is_anim(e) && crate::solid::game_of(&r.file).is_some()) {
+        let content = match scene::animation(&r.file, entry, r.cast.as_ref(), r.house.as_deref()) {
+            Ok(s) => Content::Anim(Arc::new(s)),
+            Err(e) => Content::Error(crate::app::sentence(&e.to_string())),
+        };
+        return Reply { serial: r.serial, size: 0, raw: Arc::default(), content };
+    }
+    if let (Some(entry), false) = (r.entry.as_deref().filter(|e| scene::is_model(e) && !e.ends_with(".glb")), r.data) {
+        let content = match scene::from_package(&r.file, entry) {
+            Ok(s) => Some(Content::Model(Arc::new(s))),
+            // Um material sem imagem de cores aparece em texto.
+            Err(_) if entry.starts_with("material/") => None,
+            Err(e) => Some(Content::Error(crate::app::sentence(&e.to_string()))),
+        };
+        if let Some(content) = content {
+            return Reply { serial: r.serial, size: 0, raw: Arc::default(), content };
+        }
+    }
     let read = match &r.entry {
         Some(e) => read_entry(&r.file, e, r.password.as_deref(), READ_LIMIT).map(|x| x.0).map_err(|e| e.to_string()),
         None => match std::fs::metadata(&r.file) {
@@ -76,7 +102,14 @@ fn load(r: &Request) -> Reply {
     };
     let (raw, content) = match read {
         Ok(b) => {
-            let c = decode(&b, r.entry.as_deref().unwrap_or(&r.file.to_string_lossy()));
+            let c = if b.starts_with(b"glTF") {
+                match scene::from_glb(&b, r.entry.is_none().then_some(&*r.file)) {
+                    Ok(s) => Content::Model(Arc::new(s)),
+                    Err(e) => Content::Error(crate::app::sentence(&e.to_string())),
+                }
+            } else {
+                decode(&b, r.entry.as_deref().unwrap_or(&r.file.to_string_lossy()))
+            };
             (b, c)
         }
         Err(e) => (Vec::new(), Content::Error(crate::app::sentence(&e))),
